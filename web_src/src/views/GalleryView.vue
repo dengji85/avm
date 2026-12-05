@@ -26,34 +26,9 @@ function goLibrarySettings() {
 const cont = ref([])
 const contLoading = ref(false)
 
-/* 视图模式：shelf（内容架，默认）| grid | list | waterfall
-   内容架是展示方式的增量：仍用同一批 items，分页/多选/筛选逻辑不变，
-   网格等三种旧模式随时可切回。 */
-const viewMode = ref('shelf')
-
-/* 内容架：按维度把当前结果分成横向内容行，不额外发请求 */
-const shelfRows = computed(() => {
-  const list = items.value || []
-  if (!list.length) return []
-  const rows = []
-  const add = (key, title, arr) => {
-    if (!arr || !arr.length) return
-    // 「全部影片」是兜底行，保留完整结果；其它维度行截断，避免同一批片重复铺满 DOM
-    rows.push({ key, title, items: key === 'all' ? arr : arr.slice(0, 16) })
-  }
-  add('top', t('discover.topRated'), list
-    .filter((m) => Number(m.rating) >= 4.3)
-    .sort((a, b) => Number(b.rating) - Number(a.rating)))
-  add('recent', t('discover.recentlyAdded'), [...list]
-    .sort((a, b) => String(b.release_date || '').localeCompare(String(a.release_date || ''))))
-  const count = {}
-  list.forEach((m) => (m.genres || []).forEach((g) => { count[g] = (count[g] || 0) + 1 }))
-  Object.keys(count).sort((a, b) => count[b] - count[a]).slice(0, 2).forEach((g) => {
-    add('g-' + g, g, list.filter((m) => (m.genres || []).includes(g)))
-  })
-  add('all', t('view.allMovies'), list)
-  return rows
-})
+/* 视图模式：grid（默认）| list | waterfall
+   影片库是完整列表页，按纵向排列承载分页追加；首页的横向推荐行只在发现页出现。 */
+const viewMode = ref('grid')
 
 /* 来源视图段：全部 / 我有的 / 在线收藏 / 双源 / 待补链 —— 本质是 sourceState 筛选预设 */
 const SRC_TABS = computed(() => {
@@ -379,9 +354,6 @@ watch(
         </div>
 
         <div class="seg">
-          <button :class="{ on: viewMode === 'shelf' }" @click="viewMode = 'shelf'" data-tip="内容架">
-            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5h7v6H3zM12 5h9v6h-9zM3 13h9v6H3zM14 13h7v6h-7z"/></svg>
-          </button>
           <button :class="{ on: viewMode === 'grid' }" @click="viewMode = 'grid'" data-tip="网格">
             <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
           </button>
@@ -481,28 +453,9 @@ watch(
             {{ $t('view.allMovies') }} <span class="count">{{ total }}</span>
           </div>
 
-          <!-- 内容架：按维度横向分行。空结果时落到下面的 MovieGrid 空态 -->
-          <div v-if="viewMode === 'shelf' && items.length" class="shelf">
-            <section v-for="row in shelfRows" :key="row.key" class="shelf-row">
-              <div class="shelf-row__head">
-                <h3 class="shelf-row__title">{{ row.title }}</h3>
-                <span class="shelf-row__count tabular">{{ row.items.length }}</span>
-              </div>
-              <div class="shelf-row__track">
-                <MovieCard
-                  v-for="m in row.items"
-                  :key="row.key + '-' + m.id"
-                  :movie="m"
-                  :selectable="state.selMode"
-                  @open="openDetail"
-                />
-              </div>
-            </section>
-          </div>
-
           <!-- 网格 / 瀑布流 -->
           <MovieGrid
-            v-else-if="viewMode !== 'list'"
+            v-if="viewMode !== 'list'"
             :items="items"
             :loading="loading"
             :mode="viewMode === 'waterfall' ? 'waterfall' : 'grid'"
@@ -614,40 +567,6 @@ watch(
 }
 
 /* 无限滚动：底部哨兵与状态行 */
-/* 内容架：横向滚动的内容行，一行只讲一个维度 */
-.shelf { display: flex; flex-direction: column; gap: 34px; padding-bottom: 8px; }
-.shelf-row__head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
-.shelf-row__title {
-  margin: 0;
-  font: 400 20px/1.2 var(--cin-serif, Georgia, serif);
-  letter-spacing: .01em;
-  color: var(--c-text);
-}
-.shelf-row__count {
-  font: 500 11px/1 var(--cin-mono, monospace);
-  color: var(--c-text-3);
-}
-.shelf-row__track {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 168px;
-  gap: 14px;
-  overflow-x: auto;
-  scroll-snap-type: x proximity;
-  padding-bottom: 12px;
-  scrollbar-width: none;
-}
-.shelf-row__track::-webkit-scrollbar { display: none; }
-.shelf-row__track .card { scroll-snap-align: start; }
-/* 内容架的卡片只留标题 + 一行元信息：海报才是主角 */
-.shelf-row__track .card .meta-tags,
-.shelf-row__track .card .meta-act { display: none; }
-@media (max-width: 720px) {
-  .shelf { gap: 26px; }
-  .shelf-row__track { grid-auto-columns: 132px; gap: 10px; }
-  .shelf-row__title { font-size: 17px; }
-}
-
 .lib-sentinel { height: 1px; }
 .lib-foot {
   display: flex; align-items: center; justify-content: center; gap: 8px;
