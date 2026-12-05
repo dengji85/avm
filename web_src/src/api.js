@@ -271,6 +271,26 @@ export const listTags = async () => {
 }
 export const renameTag = (oldName, newName) => post('/tags/rename', { old: oldName, new: newName })
 export const deleteTag = (name) => post('/tags/delete', { name })
+/* 标签分类 / 外观（颜色等）：只提交要改的字段 */
+export const updateTag = (id, patch) => put(`/tags/${id}`, patch)
+/* 批量归类：把选中的标签统一改成 meta / custom / derived / ai / ''（未分类） */
+export const classifyTags = (ids, kind) => post('/tags/classify', { ids, kind })
+/* 初始化历史标签：未分类标签按来源或指定分类归类，并补全旧关联的来源 */
+export const initTags = (kind = 'meta', backfillOrigin = true) =>
+  post('/tags/init', { kind, backfill_origin: backfillOrigin })
+/* 待整理：疑似重复分组 / 疑似化名 / 未分类 */
+export const tagReview = () => get('/tags/review')
+/* 批量合并到目标标签 */
+export const mergeTags = (sourceIds, targetId) =>
+  post('/tags/merge', { source_ids: sourceIds, target_id: targetId })
+/* 批量隐藏 / 恢复标签（只影响展示） */
+export const hideTags = (ids, hidden = true) => post('/tags/hide', { ids, hidden })
+/* 本片标签固定（locked）或忽略（suppressed）：忽略后自动流程不再加回 */
+export const setMovieTagState = (movieId, tagId, patch) => put(`/movies/${movieId}/tags/${tagId}`, patch)
+/* 按文件名重算全库推导标签（后台任务 + 进度轮询） */
+export const rebuildDerivedTags = () => post('/tags/rebuild-derived', {})
+export const derivedTagsStatus = () => get('/tags/rebuild-derived/status')
+export const cancelDerivedTags = () => post('/tags/rebuild-derived/cancel', {})
 /* AI 建议转正：新标签以 source='ai' 入库（供后期批量清理）；返回更新后的影片详情 */
 export const aiPromoteTags = (movieId, names) => post(`/movies/${movieId}/tags/ai-promote`, { names })
 export const cleanupTags = (source) => post('/tags/cleanup', { source })

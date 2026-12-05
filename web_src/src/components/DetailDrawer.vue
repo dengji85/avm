@@ -5,7 +5,7 @@ import {
   getMovie, updateMovie, deleteMovie, toggleFlag, playMovie,
   exportNfo, getPreviews, getSimilar, coverUrl, coverThumbUrl, fanartUrl, uploadCover, clearCover,
   extractCover,
-  listTags, renameTag, deleteTag, aiPromoteTags, cleanupTags,
+  listTags, aiPromoteTags, setMovieTagState,
   dlnaDevices, dlnaAddDevice, dlnaCast, dlnaStop,
   getActress, avatarUrl, getConfig, scanMovieSubtitles, extStatus,
   adCheckResult, adCheckRunOne, adSheetUrl,
@@ -16,6 +16,7 @@ import {
 } from '../api.js'
 import SubtitleSummary from './SubtitleSummary.vue'
 import AddToCollectionBtn from './AddToCollectionBtn.vue'
+import TagManager from './TagManager.vue'
 import {
   toast, confirmDialog, copyText, coverFallback, avatarFallback, fmtSize, fmtDuration,
   fmtDate, fmtAgo, qualityTag, isLocalHost,
@@ -726,6 +727,7 @@ async function load() {
   markers.value = []
   editing.value = false
   adSheetOpen.value = false
+  tagMenuId.value = 0
   loadAd()
   try {
     const m = await getMovie(id.value)
@@ -758,6 +760,7 @@ async function load() {
 function close() {
   state.currentId = null
   playing.value = false
+  tagMenuId.value = 0
   stopSourcePoll()
   closeLightbox()
 }
@@ -826,7 +829,7 @@ async function doScrape(force = false) {
  *  刮削结束后由任务状态驱动。这里不能用 load()：它会把 tab 打回预览页、把 playing
  *  置 false，用户正看着片或停在字幕 / 剧照标签上时，观感就是「页面被重置了」。
  */
-async function reloadMeta() {
+async function reloadMeta(bustImage = true) {
   if (!id.value) return
   try {
     const m = await getMovie(id.value)
@@ -837,8 +840,10 @@ async function reloadMeta() {
     m.tags = tags
     mv.value = m
     ws.syncMovie(m)
-    bust.value = Date.now()      // 换封面后强制重新取图
-    loadAd()                     // 广告检测结果可能也变了
+    if (bustImage) {
+      bust.value = Date.now()    // 换封面后强制重新取图
+      loadAd()                   // 广告检测结果可能也变了
+    }
   } catch (e) { /* 静默：元数据刷新失败不该打断当前页面 */ }
 }
 
@@ -947,6 +952,102 @@ function curTags() {
   if (typeof t === 'string' && t) return t.split(',').map((s) => s.trim()).filter(Boolean)
   return []
 }
+/** 后端返回的影片详情里 tags 可能是字符串；统一成数组，避免模板里 .length 报错 */
+function normalizeMovieTags(m) {
+  if (!m) return null
+  let tags = m.tags
+  if (typeof tags === 'string') tags = tags ? tags.split(',').map((s) => s.trim()).filter(Boolean) : []
+  else if (!Array.isArray(tags)) tags = []
+  m.tags = tags
+  return m
+}
+/* ---------- 标签来源与外观 ----------
+   每个标签都带来源（刮削 / 我的 / 文件名推测 / AI）。文件名推导必须显式标「推测」，
+   不能和刮削元数据混为一谈；分类 kind 由后端给出，缺失时按来源兜底。 */
+const TAG_ORIGIN_KIND = { manual: 'custom', scraper: 'meta', filename: 'derived', ai: 'ai' }
+const TAG_ORIGIN_LABEL_KEY = {
+  manual: 'detail.tagSourceManual', scraper: 'detail.tagSourceScraper',
+  filename: 'detail.tagSourceFilename', ai: 'detail.tagSourceAi',
+}
+function tagKindOf(tag) {
+  if (!tag) return ''
+  const base = String(tag.origin || '').split(':')[0]
+  return tag.kind || TAG_ORIGIN_KIND[base] || ''
+}
+/** 标签库里的条目没有 origin，只有 source；手动选标签时按它排除刮削元数据 */
+function tagDictKind(tag) {
+  if (!tag) return ''
+  if (tag.kind) return tag.kind
+  if (tag.source === 'scraper') return 'meta'
+  if (tag.source === 'ai') return 'ai'
+  return ''
+}
+const tagItems = computed(() => {
+  const items = mv.value && mv.value.tag_items
+  if (Array.isArray(items) && items.length) return items
+  // 兼容没有 tag_items 的旧数据 / 旧服务：退化成纯名称列表
+  return curTags().map((name) => ({
+    id: 0, name, kind: '', origin: '', origins: [], confidence: 0,
+    evidence: '', locked: 0, suppressed: 0,
+  }))
+})
+const hasDerivedTag = computed(() => tagItems.value.some((tag) => tagKindOf(tag) === 'derived'))
+const hasTopicTag = computed(() => tagItems.value.some((tag) => tagKindOf(tag) === 'topic'))
+function tagOriginLabel(origin) {
+  const base = String(origin || '').split(':')[0]
+  return t(TAG_ORIGIN_LABEL_KEY[base] || 'detail.tagSourceUnknown')
+}
+function tagTip(tag) {
+  const kind = tagKindOf(tag)
+  const src = kind === 'topic' ? t('detail.tagSourceTopic') : tagOriginLabel(tag.origin)
+  const parts = [t('detail.tagTipSource', { src })]
+  if (kind === 'derived' && tag.confidence) {
+    parts.push(t('detail.tagTipConfidence', { n: tag.confidence }))
+  }
+  if (tag.evidence) parts.push(t('detail.tagTipEvidence', { e: tag.evidence }))
+  if (tag.locked) parts.push(t('detail.tagTipLocked'))
+  return parts.join(' · ')
+}
+function tagStyle(tag) {
+  const style = {}
+  if (tag.color) {
+    style.background = tag.color
+    style.borderColor = tag.color
+    style.color = tag.text_color || '#fff'
+  }
+  return style
+}
+const tagMenuId = ref(0)
+function toggleTagMenu(tag) {
+  tagMenuId.value = tagMenuId.value === tag.id ? 0 : tag.id
+}
+async function toggleTagLock(tag) {
+  try {
+    const r = await setMovieTagState(id.value, tag.id, { locked: !tag.locked })
+    tag.locked = r.locked
+    tagMenuId.value = 0
+    toast(r.locked ? t('detail.tagLockedToast') : t('detail.tagUnlockedToast'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+}
+async function ignoreTag(tag) {
+  if (!(await confirmDialog(t('detail.tagIgnoreTitle'), t('detail.tagIgnoreDesc', { name: tag.name }), { danger: false }))) return
+  try {
+    await setMovieTagState(id.value, tag.id, { suppressed: true })
+    tagMenuId.value = 0
+    mv.value = {
+      ...mv.value,
+      tags: curTags().filter((n) => n !== tag.name),
+      tag_items: tagItems.value.filter((x) => x.id !== tag.id),
+    }
+    toast(t('detail.tagIgnored', { name: tag.name }), 'ok')
+    window.dispatchEvent(new CustomEvent('avm-refresh'))
+  } catch (e) { toast(e.message, 'err') }
+}
+function onDocClick(e) {
+  if (tagMenuId.value && !(e.target.closest && e.target.closest('.tag-menu, .tag-more'))) {
+    tagMenuId.value = 0
+  }
+}
 async function ensureTags() {
   if (!allTags.value.length) {
     try { allTags.value = await listTags() } catch (e) { /* 忽略 */ }
@@ -957,6 +1058,10 @@ const tagSuggest = computed(() => {
   const picked = new Set(curTags())
   return allTags.value
     .filter((t) => !picked.has(t.name))
+    // 手动选标签只给「我的 + AI + 未分类」：刮削、标题话题、文件名推测由各自流程维护。
+    // 未分类必须保留：老版本升级上来的自定义标签还没有 kind，不能从候选里消失。
+    .filter((t) => !t.hidden)
+    .filter((t) => ['custom', 'ai', ''].includes(tagDictKind(t)))
     .filter((t) => !q || t.name.toLowerCase().includes(q))
     .slice(0, 8)
 })
@@ -967,8 +1072,8 @@ async function addTag() {
   tagBusy.value = true
   try {
     const next = [...curTags(), name]
-    await updateMovie(id.value, { tags: next })
-    mv.value = { ...mv.value, tags: next }
+    const r = await updateMovie(id.value, { tags: next })
+    mv.value = normalizeMovieTags(r) || { ...mv.value, tags: next }
     if (!allTags.value.some((t) => t.name === name)) allTags.value.push({ name, count: 1 })
     newTag.value = ''
     showTagSuggest.value = false
@@ -986,8 +1091,8 @@ async function removeTag(name) {
   tagBusy.value = true
   try {
     const next = curTags().filter((t) => t !== name)
-    await updateMovie(id.value, { tags: next })
-    mv.value = { ...mv.value, tags: next }
+    const r = await updateMovie(id.value, { tags: next })
+    mv.value = normalizeMovieTags(r) || { ...mv.value, tags: next }
     window.dispatchEvent(new CustomEvent('avm-refresh'))
   } catch (e) { toast(e.message, 'err') }
   finally { tagBusy.value = false }
@@ -1020,71 +1125,13 @@ async function clearAiTags() {
   try { await saveAiTags([]) } catch (e) { toast(e.message, 'err') }
 }
 
-/* ---------- 全局标签管理（改名 / 删除无关联标签） ---------- */
+/* ---------- 全局标签管理：逻辑在 TagManager.vue，这里只管开关与刷新 ---------- */
 const showTagMgr = ref(false)
-const allTagList = ref([])
-const tagMgrBusy = ref(false)
-const editingTag = ref('')
-const editingTagNew = ref('')
-async function openTagMgr() {
-  showTagMgr.value = true
-  await refreshTagMgr()
-}
-async function refreshTagMgr() {
-  try { allTagList.value = await listTags() } catch (e) { toast(e.message, 'err') }
-}
-async function doRenameTag() {
-  const oldN = editingTag.value
-  const newN = (editingTagNew.value || '').trim()
-  if (!oldN || !newN || tagMgrBusy.value) return
-  tagMgrBusy.value = true
-  try {
-    const r = await renameTag(oldN, newN)
-    toast(r.merged ? t('detail.mergedTo', { name: newN }) : t('detail.renamed'), 'ok')
-    editingTag.value = ''
-    editingTagNew.value = ''
-    await refreshTagMgr()
-    // 若当前影片命中该标签，同步显示名
-    if (curTags().includes(oldN)) {
-      mv.value = { ...mv.value, tags: curTags().map((t) => (t === oldN ? newN : t)) }
-    }
-    window.dispatchEvent(new CustomEvent('avm-refresh'))
-  } catch (e) { toast(e.message, 'err') }
-  finally { tagMgrBusy.value = false }
-}
-async function doDeleteTag(name) {
-  if (tagMgrBusy.value) return
-  if (!(await confirmDialog(t('detail.deleteTagTitle'), t('detail.deleteTagDesc', { name }), { danger: true }))) return
-  tagMgrBusy.value = true
-  try {
-    await deleteTag(name)
-    toast(t('detail.deletedTag', { name }), 'ok')
-    await refreshTagMgr()
-    if (curTags().includes(name)) {
-      const next = curTags().filter((t) => t !== name)
-      await updateMovie(id.value, { tags: next })
-      mv.value = { ...mv.value, tags: next }
-    }
-    window.dispatchEvent(new CustomEvent('avm-refresh'))
-  } catch (e) { toast(e.message, 'err') }
-  finally { tagMgrBusy.value = false }
-}
-
-/* 批量清理 AI 来源标签：删除标签及其全部影片关联（确认后执行） */
-const aiTagCount = computed(() => allTagList.value.filter((x) => x.source === 'ai').length)
-async function doCleanupAiTags() {
-  if (tagMgrBusy.value || !aiTagCount.value) return
-  const names = allTagList.value.filter((x) => x.source === 'ai').map((x) => x.name).join('、')
-  if (!(await confirmDialog(t('detail.aiTagCleanup'), t('detail.aiTagCleanupDesc', { n: aiTagCount.value, names }), { danger: true }))) return
-  tagMgrBusy.value = true
-  try {
-    const r = await cleanupTags('ai')
-    toast(t('detail.aiTagCleaned', { n: r.removed }), 'ok')
-    await refreshTagMgr()
-    if (id.value) await load()
-    window.dispatchEvent(new CustomEvent('avm-refresh'))
-  } catch (e) { toast(e.message, 'err') }
-  finally { tagMgrBusy.value = false }
+function openTagMgr() { showTagMgr.value = true }
+async function onTagsChanged() {
+  allTags.value = []                 // 分类/颜色可能变了，下次输入时重新拉取
+  await reloadMeta(false)
+  window.dispatchEvent(new CustomEvent('avm-refresh'))
 }
 const suggestIdx = ref(-1)
 function onTagBlur() { setTimeout(() => { showTagSuggest.value = false; suggestIdx.value = -1 }, 150) }
@@ -1295,8 +1342,16 @@ function onKey(e) {
     stepLightbox(e.key === 'ArrowLeft' ? -1 : 1)
   }
 }
-onMounted(() => { window.addEventListener('keydown', onKey) })
-onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSourcePoll() })
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('click', onDocClick)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('click', onDocClick)
+  clearTimeout(rebuildTimer)
+  stopSourcePoll()
+})
 </script>
 
 <template>
@@ -1658,17 +1713,36 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
               <div class="dd-sec-t">{{ $t('detail.secTags') }}</div>
               <div class="dd-tags">
                 <div class="dd-tags-head">
-                  <span class="lbl">{{ $t('detail.customTags') }}</span>
+                  <span class="lbl">{{ $t('detail.tagClickHint') }}</span>
                   <button class="link-btn" @click="openTagMgr">{{ $t('detail.manageTags') }}</button>
                   <button v-if="ai.ready" class="link-btn" :title="$t('ai.tagsHint')" @click="openAiWithTags">✨ {{ $t('ai.tagsSuggest') }}</button>
                 </div>
-                <div v-if="mv.tags && mv.tags.length" class="chip-list wrap">
-                  <span v-for="t in mv.tags" :key="t" class="badge tag-removable clickable" @click="filterByTag(t)">
-                    {{ t }}
-                    <button class="tag-x" :title="$t('detail.removeTagTitle') + t" @click.stop="removeTag(t)">×</button>
+                <div v-if="tagItems.length" class="chip-list wrap">
+                  <span v-for="tag in tagItems" :key="tag.id || tag.name" class="dd-tag-wrap">
+                    <span class="badge tag-removable clickable"
+                          :class="['tag-kind-' + (tagKindOf(tag) || 'unknown'), { 'tag-pinned': tag.locked }]"
+                          :style="tagStyle(tag)"
+                          :title="tagTip(tag)"
+                          @click="filterByTag(tag.name)">
+                      <span v-if="tagKindOf(tag) === 'derived'" class="tag-derived-mark">{{ $t('detail.tagDerivedShort') }}</span>
+                      <span v-else-if="tagKindOf(tag) === 'topic'" class="tag-derived-mark">{{ $t('detail.tagTopicShort') }}</span>
+                      <span v-else-if="tagKindOf(tag) === 'ai'" class="tag-derived-mark">✨</span>
+                      {{ tag.name }}
+                      <button class="tag-x" :title="$t('detail.removeTagTitle') + tag.name" @click.stop="removeTag(tag.name)">×</button>
+                      <button v-if="tag.id" class="tag-more" :title="$t('detail.tagMore')" @click.stop="toggleTagMenu(tag)">⋯</button>
+                    </span>
+                    <div v-if="tag.id && tagMenuId === tag.id" class="tag-menu" @click.stop>
+                      <button class="tag-menu-item" @click="toggleTagLock(tag)">
+                        {{ tag.locked ? $t('detail.tagUnlock') : $t('detail.tagLock') }}
+                      </button>
+                      <button class="tag-menu-item danger" @click="ignoreTag(tag)">{{ $t('detail.tagIgnore') }}</button>
+                      <p class="tag-menu-hint">{{ tag.locked ? $t('detail.tagLockHint') : $t('detail.tagIgnoreHint') }}</p>
+                    </div>
                   </span>
                 </div>
                 <div v-else class="dim small">{{ $t('detail.noTags') }}</div>
+                <p v-if="hasTopicTag" class="tag-hint">{{ $t('detail.tagTopicHint') }}</p>
+                <p v-if="hasDerivedTag" class="tag-hint">{{ $t('detail.tagDerivedHint') }}</p>
 
                 <!-- AI 建议标签：待定区，不进标签库；转正（＋）后才参与筛选/统计 -->
                 <div v-if="aiTags.length" class="ai-tags-row">
@@ -1698,7 +1772,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
                       @keydown.up.prevent="moveSuggest(-1)"
                       @keydown.esc="showTagSuggest = false"
                     />
-                    <div v-if="showTagSuggest && tagSuggest.length" class="tag-suggest">
+                    <div v-if="showTagSuggest && (tagSuggest.length || newTag.trim())" class="tag-suggest">
                       <button
                         v-for="(s, i) in tagSuggest"
                         :key="s.name"
@@ -1710,44 +1784,16 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
                         <span>{{ s.name }}</span>
                         <span class="dim small">{{ $t('detail.usedCount', { n: s.count }) }}</span>
                       </button>
+                      <div class="tag-suggest-hint">
+                        {{ tagSuggest.length ? $t('detail.tagSuggestCustomOnly') : $t('detail.tagSuggestNone') }}
+                      </div>
                     </div>
                   </div>
                   <button class="btn tiny" :disabled="tagBusy || !newTag.trim()" @click="addTag">{{ $t('common.add') }}</button>
                 </div>
 
-                <!-- 全局标签管理弹窗 -->
-                <div v-if="showTagMgr" class="tag-mgr" @click.self="showTagMgr = false">
-                  <div class="tag-mgr-box">
-                    <div class="tm-head">
-                      <b>{{ $t('detail.manageTags') }}</b>
-                      <button class="icon-btn" :title="$t('common.close')" @click="showTagMgr = false">×</button>
-                    </div>
-                    <p class="muted small">{{ $t('detail.tagMgrHint') }}</p>
-                    <div class="dd-tags-head">
-                      <span v-if="aiTagCount" class="dim small">✨ {{ $t('detail.aiTagCount', { n: aiTagCount }) }}</span>
-                      <button v-if="aiTagCount" class="link-btn danger"
-                              :title="$t('detail.aiTagCleanupTip')" @click="doCleanupAiTags">{{ $t('detail.aiTagCleanup') }}</button>
-                    </div>
-                    <div v-if="!allTagList.length" class="dim">{{ $t('detail.noTags') }}</div>
-                    <ul class="tm-list">
-                      <li v-for="t in allTagList" :key="t.id" class="tm-item">
-                        <template v-if="editingTag === t.name">
-                          <input v-model="editingTagNew" class="tm-input" @keydown.enter.prevent="doRenameTag" :placeholder="$t('detail.newName')" />
-                          <button class="btn tiny" :disabled="tagMgrBusy || !editingTagNew.trim()" @click="doRenameTag">{{ $t('common.save') }}</button>
-                          <button class="btn tiny ghost" @click="editingTag = ''">{{ $t('common.cancel') }}</button>
-                        </template>
-                        <template v-else>
-                          <span class="tm-name">{{ t.name }}<span v-if="t.source === 'ai'" class="badge ai-src" :title="$t('detail.aiTagCleanupTip')">✨</span><span v-else-if="t.source === 'scraper'" class="badge scraper-src" :title="$t('detail.scraperSrcTip')">⇩</span></span>
-                          <span class="dim small">{{ $t('detail.usedCount', { n: t.count }) }}</span>
-                          <span class="tm-actions">
-                            <button class="link-btn" @click="editingTag = t.name; editingTagNew = t.name">{{ $t('detail.rename') }}</button>
-                            <button class="link-btn danger" @click="doDeleteTag(t.name)">{{ $t('common.delete') }}</button>
-                          </span>
-                        </template>
-                      </li>
-                    </ul>
-                  </div>
-                </div>
+                <TagManager :open="showTagMgr" :movie-id="id"
+                            @close="showTagMgr = false" @changed="onTagsChanged" />
               </div>
             </div>
 
@@ -2097,7 +2143,10 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
             </div>
             <div class="rail-list">
               <div v-for="s in similar" :key="s.id" class="sim" @click="state.currentId = s.id">
-                <img :src="coverThumbUrl(s.id, 220)" alt="" @error="coverFallback" />
+                <!-- 侧栏卡片实际宽 276px，220 会被后端降到 160 档再放大，糊成一片；按 1x/2x 取 360/720 -->
+                <img :src="coverThumbUrl(s.id, 360)"
+                     :srcset="`${coverThumbUrl(s.id, 360)} 1x, ${coverThumbUrl(s.id, 720)} 2x`"
+                     alt="" @error="coverFallback" />
                 <button class="sim-play" :title="$t('detail.playNow')" @click.stop="playSimilar(s)">▶</button>
                 <div class="sim-t ellipsis">{{ s.title || s.code }}</div>
               </div>
@@ -2238,6 +2287,52 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
 .badge.ai-src, .badge.scraper-src { font-size: 10px; padding: 0 4px; margin-left: 4px; }
 .badge.ai-src { color: var(--c-primary); }
 .badge.scraper-src { color: var(--c-text-dim, #999); }
+/* 标签来源：文件名推测 / AI 用虚线，避免被误认为刮削元数据 */
+.dd-tag-wrap { position: relative; display: inline-flex; }
+.badge.tag-kind-derived {
+  border-style: dashed; border-color: var(--c-warn);
+  background: var(--c-warn-soft); color: var(--c-warn);
+}
+.badge.tag-kind-ai {
+  border-style: dashed; border-color: rgba(155, 89, 182, .5);
+  background: var(--c-violet-soft);
+}
+.badge.tag-kind-meta {
+  border-color: rgba(47, 125, 224, .45);
+  background: var(--c-info-soft);
+}
+.badge.tag-kind-topic {
+  border-style: dotted; border-color: rgba(224, 53, 90, .5);
+  background: var(--c-accent-soft); color: var(--c-accent);
+}
+.badge.tag-kind-custom {
+  border-color: var(--c-primary-line);
+  background: var(--c-primary-soft);
+}
+.badge.tag-pinned { box-shadow: inset 0 0 0 1px var(--c-primary); }
+.tag-derived-mark { font-size: 10px; opacity: .85; margin-right: 2px; letter-spacing: .02em; }
+.tag-more {
+  border: 0; background: transparent; color: inherit; opacity: .55; cursor: pointer;
+  font-size: 12px; line-height: 1; padding: 0 2px;
+}
+.tag-more:hover { opacity: 1; }
+.tag-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 80; min-width: 190px;
+  background: var(--c-surface-3); border: 1px solid var(--c-line-strong);
+  border-radius: 8px; box-shadow: var(--sh-3); padding: 4px;
+}
+.tag-menu-item {
+  display: block; width: 100%; text-align: left; border: 0; background: transparent;
+  color: var(--c-text); font: inherit; font-size: var(--fs-sm);
+  padding: 6px 8px; border-radius: 6px; cursor: pointer;
+}
+.tag-menu-item:hover { background: var(--c-primary-soft); color: var(--c-primary-text); }
+.tag-menu-item.danger { color: var(--c-danger, #e5484d); }
+.tag-menu-hint {
+  margin: 2px 0 0; padding: 2px 8px 6px; font-size: 11px;
+  color: var(--c-text-3); line-height: 1.4;
+}
+.tag-hint { margin: 6px 0 0; font-size: 11px; color: var(--c-text-3); }
 .tag-edit { display: flex; gap: var(--sp-2); align-items: center; }
 .tag-input-wrap { position: relative; flex: 1; min-width: 0; }
 .tag-input {
@@ -2258,6 +2353,11 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
   padding: 6px 8px; border-radius: 6px;
 }
 .tag-suggest-item:hover, .tag-suggest-item.on { background: var(--c-primary-soft); color: var(--c-primary-text); }
+.tag-suggest-hint {
+  padding: 5px 8px 3px; font-size: 11px; line-height: 1.4;
+  color: var(--c-text-3); border-top: 1px solid var(--c-line);
+  margin-top: 3px;
+}
 
 /* 顶部横版大图：3:2（贴近 DVD 封面 1.48 的比例，基本不裁标题带）。
    三种布局由 .layout-* 控制：hero 整宽沉浸 / split 左图右信息 / compact 紧凑横图 */
@@ -2890,18 +2990,4 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); stopSource
 .link-btn.danger { color: var(--c-danger, #e5484d); }
 .dd-tags-head { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 
-/* 全局标签管理弹窗 */
-.tag-mgr { position: fixed; inset: 0; z-index: 1200; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; padding: var(--sp-4); }
-.tag-mgr-box { width: min(520px, 100%); max-height: 80vh; display: flex; flex-direction: column; background: var(--c-surface-2); border: 1px solid var(--c-line-strong); border-radius: var(--r-lg); box-shadow: var(--sh-3); overflow: hidden; }
-.tm-head { display: flex; align-items: center; justify-content: space-between; padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--c-line); }
-.tag-mgr-box .muted { margin: 0; padding: var(--sp-3) var(--sp-5); }
-.tm-list { list-style: none; margin: 0; padding: var(--sp-2) var(--sp-3) var(--sp-4); overflow-y: auto; }
-.tm-item { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm); }
-.tm-item:nth-child(odd) { background: var(--c-surface); }
-.tm-name { font-weight: 600; }
-.tm-actions { margin-left: auto; display: flex; gap: var(--sp-3); }
-.tm-input { flex: 1; box-sizing: border-box; background: var(--c-surface-2); border: 1px solid var(--c-line); color: var(--c-text); border-radius: 8px; padding: 6px 10px; font: inherit; font-size: var(--fs-sm); }
-.tm-input:focus { outline: none; border-color: var(--c-primary); }
-.icon-btn { border: 0; background: transparent; color: var(--c-text-3); cursor: pointer; font-size: 20px; line-height: 1; padding: 0 4px; }
-.icon-btn:hover { color: var(--c-text-1); }
 </style>

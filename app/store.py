@@ -140,6 +140,14 @@ def ensure_tag(conn: sqlite3.Connection, name: Any) -> Optional[int]:
     return get_or_create(conn, "tags", name)
 
 
+def movie_id_by_key(conn: sqlite3.Connection, key: Any) -> Optional[int]:
+    """按归并键取影片 id；扫描写库后给文件名标签推导定位用。"""
+    if not key:
+        return None
+    row = conn.execute("SELECT id FROM movies WHERE key = ?", (str(key),)).fetchone()
+    return int(row[0]) if row else None
+
+
 def set_relations(conn: sqlite3.Connection, movie_id: int, kind: str,
                   names: Iterable[Any], replace: bool = True, source: str = "") -> None:
     link_table, col, tax_table = _REL_META[kind]
@@ -196,12 +204,233 @@ def merge_duplicate_genres(conn: sqlite3.Connection) -> Dict[str, Any]:
 
 def get_relations(conn: sqlite3.Connection, movie_id: int, kind: str) -> List[str]:
     link_table, col, tax_table = _REL_META[kind]
+    hidden = (" AND COALESCE(l.suppressed, 0) = 0 AND COALESCE(t.hidden, 0) = 0"
+              if kind == "tag" else "")
     rows = conn.execute(
         f"SELECT t.name FROM {link_table} l JOIN {tax_table} t ON t.id = l.{col} "
-        f"WHERE l.movie_id = ? ORDER BY t.name",
+        f"WHERE l.movie_id = ?{hidden} ORDER BY t.name",
         (movie_id,),
     ).fetchall()
     return [r[0] for r in rows]
+
+
+# ---- 标签溯源：origin 决定优先级，filename 推导的标签带置信度与证据 ----
+_TAG_ORIGIN_PRIORITY = {"manual": 4, "scraper": 3, "filename": 2, "ai": 1, "": 0}
+# 标签分类白名单：空值表示历史数据尚未分类
+# topic = 旧版 avwiki 从标题提取的话题 / 化名，和官方刮削元数据分开
+TAG_KINDS = ("", "meta", "topic", "custom", "derived", "ai")
+_TAG_STYLES = ("", "solid", "outline", "dashed")
+_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+_TAG_ORIGIN_KIND = {"manual": "custom", "scraper": "meta", "filename": "derived", "ai": "ai"}
+_TAG_ORIGIN_SOURCE = {"manual": "", "scraper": "scraper", "filename": "", "ai": "ai"}
+# 标签词典的 kind 取「历史上最强来源」：人工 > 刮削 > 文件名 > AI。
+# 用户后续可在标签管理器里改，自动流程只做升级、不改写更高等级的分类。
+_TAG_KIND_PRIORITY = {"custom": 5, "meta": 4, "topic": 3, "derived": 2, "ai": 1, "": 0}
+
+
+def _tag_origin_base(origin: Any) -> str:
+    """把 scraper:javbus 这类细分来源归一成优先级用的基类。"""
+    return str(origin or "").split(":", 1)[0]
+
+
+def get_tag_items(conn: sqlite3.Connection, movie_id: int,
+                  include_suppressed: bool = False) -> List[Dict[str, Any]]:
+    """影片的标签明细：名称 + 分类 + 外观 + 来源/置信度/证据/锁定状态。"""
+    where = "" if include_suppressed else (
+        " AND COALESCE(mt.suppressed, 0) = 0 AND COALESCE(t.hidden, 0) = 0")
+    rows = query_all(
+        conn,
+        "SELECT t.id, t.name, t.kind, t.color, t.text_color, t.style, t.hidden, "
+        "       mt.origin, mt.origins, mt.confidence, mt.evidence, mt.locked, mt.suppressed "
+        "FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id "
+        "WHERE mt.movie_id = ?" + where + " ORDER BY t.name",
+        (movie_id,),
+    )
+    for r in rows:
+        r["kind"] = str(r.get("kind") or "")
+        r["origin"] = str(r.get("origin") or "")
+        origins = _parse_tag_origins(
+            r.get("origins"), r.get("origin"), int(r.get("confidence") or 0),
+            str(r.get("evidence") or ""))
+        r["origins"] = sorted(origins.values(),
+                              key=lambda x: (-_TAG_ORIGIN_PRIORITY.get(str(x["o"]), 0),
+                                             -int(x.get("c") or 0)))
+        r["confidence"] = int(r.get("confidence") or 0)
+        r["locked"] = int(r.get("locked") or 0)
+        r["suppressed"] = int(r.get("suppressed") or 0)
+    return rows
+
+
+def _parse_tag_origins(raw: Any, origin: Any = "", confidence: int = 0,
+                       evidence: str = "") -> Dict[str, Dict[str, Any]]:
+    """把 origins JSON 解析成 {基类来源: {o,c,e}}；兼容只有 origin 字段的旧记录。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = []
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                base = _tag_origin_base(item.get("o") or item.get("origin") or "")
+                if not base:
+                    continue
+                out[base] = {"o": base, "c": int(item.get("c") or 0),
+                             "e": str(item.get("e") or "")}
+    if not out and origin:
+        base = _tag_origin_base(origin)
+        if base:
+            out[base] = {"o": base, "c": int(confidence or 0), "e": str(evidence or "")}
+    return out
+
+
+def _strongest_origin(origins: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    return max(origins.values(),
+               key=lambda x: (_TAG_ORIGIN_PRIORITY.get(str(x.get("o") or ""), 0),
+                              int(x.get("c") or 0)))
+
+
+def _dump_origins(origins: Dict[str, Dict[str, Any]]) -> str:
+    return json.dumps(list(origins.values()), ensure_ascii=False, separators=(",", ":"))
+
+
+def set_tag_links(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any],
+                  origin: str = "manual", confidence: int = 0, evidence: str = "",
+                  locked: int = 0, replace_origin: bool = True) -> None:
+    """写入（或替换）某一来源的标签关联。
+
+    每个影片-标签只保留一行，origins 记录所有来源，origin 是其中优先级最高的一个：
+    manual > scraper > filename > ai。用户隐藏（suppressed）的标签不会被自动来源重新加回；
+    用户锁定（locked）的标签也不会被更低优先级的来源覆盖。
+    """
+    base = _tag_origin_base(origin) or "manual"
+    if base not in _TAG_ORIGIN_PRIORITY:
+        base = "manual"
+    desired = []
+    for raw in names or []:
+        name = norm_name(canonical_term(raw)) or norm_name(raw)
+        if name and name not in desired:
+            desired.append(name)
+
+    if replace_origin:
+        # 只移除同来源；若该标签还有其它来源（如文件名推导），降级而不是整行删除。
+        # 用户隐藏/锁定的关联一律保留，避免用户操作被自动流程抹掉。
+        rows = conn.execute(
+            "SELECT tag_id, origin, origins, confidence, evidence, suppressed, locked "
+            "FROM movie_tag WHERE movie_id = ?", (movie_id,)).fetchall()
+        for r in rows:
+            if int(r["suppressed"] or 0) or int(r["locked"] or 0):
+                continue
+            origins = _parse_tag_origins(
+                r["origins"], r["origin"], r["confidence"], r["evidence"])
+            if base not in origins:
+                continue
+            origins.pop(base, None)
+            if not origins:
+                conn.execute("DELETE FROM movie_tag WHERE movie_id = ? AND tag_id = ?",
+                             (movie_id, int(r["tag_id"])))
+                continue
+            best = _strongest_origin(origins)
+            conn.execute(
+                "UPDATE movie_tag SET origin = ?, origins = ?, confidence = ?, evidence = ?, "
+                "updated_at = datetime('now','localtime') WHERE movie_id = ? AND tag_id = ?",
+                (best["o"], _dump_origins(origins), int(best.get("c") or 0),
+                 str(best.get("e") or ""), movie_id, int(r["tag_id"])),
+            )
+
+    for name in desired:
+        row = conn.execute("SELECT id, kind FROM tags WHERE name = ?", (name,)).fetchone()
+        if row:
+            tid = int(row["id"])
+            cur_kind = str(row["kind"] or "")
+            new_kind = _TAG_ORIGIN_KIND.get(base, "")
+            if _TAG_KIND_PRIORITY.get(new_kind, 0) > _TAG_KIND_PRIORITY.get(cur_kind, 0):
+                conn.execute("UPDATE tags SET kind = ? WHERE id = ?", (new_kind, tid))
+        else:
+            tid = int(conn.execute(
+                "INSERT INTO tags(name, source, kind) VALUES(?, ?, ?)",
+                (name, _TAG_ORIGIN_SOURCE.get(base, ""), _TAG_ORIGIN_KIND.get(base, "")),
+            ).lastrowid)
+
+        cur = conn.execute(
+            "SELECT origin, origins, confidence, evidence, locked, suppressed "
+            "FROM movie_tag WHERE movie_id = ? AND tag_id = ?",
+            (movie_id, tid),
+        ).fetchone()
+        entry = {"o": base, "c": int(confidence or 0), "e": str(evidence or "")}
+        if cur:
+            if int(cur["suppressed"] or 0) and base != "manual":
+                continue
+            origins = _parse_tag_origins(
+                cur["origins"], cur["origin"], cur["confidence"], cur["evidence"])
+            origins[base] = entry
+            best = _strongest_origin(origins)
+            conn.execute(
+                "UPDATE movie_tag SET origin = ?, origins = ?, confidence = ?, evidence = ?, "
+                "locked = ?, suppressed = 0, updated_at = datetime('now','localtime') "
+                "WHERE movie_id = ? AND tag_id = ?",
+                (best["o"], _dump_origins(origins), int(best.get("c") or 0),
+                 str(best.get("e") or ""), max(int(cur["locked"] or 0), int(locked or 0)),
+                 movie_id, tid),
+            )
+        else:
+            origins = {base: entry}
+            conn.execute(
+                "INSERT INTO movie_tag(movie_id, tag_id, origin, origins, confidence, evidence, "
+                "locked, suppressed, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, 0, datetime('now','localtime'))",
+                (movie_id, tid, base, _dump_origins(origins), int(confidence or 0),
+                 evidence or "", int(locked or 0)),
+            )
+
+
+def replace_manual_tags(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any]) -> None:
+    """用户在详情页保存标签列表：新列表视为人工权威，未保留的自动标签转为隐藏。
+
+    人工来源的旧关联直接删除；其它来源（刮削 / 文件名 / AI）改为 suppressed，
+    这样后续刮削或重扫不会把用户删掉的标签又加回来。用户重新加回时恢复为 manual。
+    """
+    desired = []
+    for raw in names or []:
+        name = norm_name(canonical_term(raw)) or norm_name(raw)
+        if name and name not in desired:
+            desired.append(name)
+    target = set(desired)
+    rows = query_all(
+        conn,
+        "SELECT t.id, t.name, mt.origin, mt.origins, mt.confidence, mt.evidence "
+        "FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id WHERE mt.movie_id = ?",
+        (movie_id,),
+    )
+    for r in rows:
+        if r["name"] in target:
+            continue
+        origins = _parse_tag_origins(
+            r["origins"], r["origin"], r["confidence"], r["evidence"])
+        if _tag_origin_base(r["origin"]) == "manual":
+            origins.pop("manual", None)
+            if not origins:
+                conn.execute("DELETE FROM movie_tag WHERE movie_id = ? AND tag_id = ?",
+                             (movie_id, int(r["id"])))
+                continue
+            best = _strongest_origin(origins)
+            conn.execute(
+                "UPDATE movie_tag SET origin = ?, origins = ?, confidence = ?, evidence = ?, "
+                "suppressed = 1, updated_at = datetime('now','localtime') "
+                "WHERE movie_id = ? AND tag_id = ?",
+                (best["o"], _dump_origins(origins), int(best.get("c") or 0),
+                 str(best.get("e") or ""), movie_id, int(r["id"])),
+            )
+        else:
+            conn.execute(
+                "UPDATE movie_tag SET suppressed = 1, updated_at = datetime('now','localtime') "
+                "WHERE movie_id = ? AND tag_id = ?",
+                (movie_id, int(r["id"])),
+            )
+    for name in desired:
+        set_tag_links(conn, movie_id, [name], origin="manual", locked=1, replace_origin=False)
 
 
 # ----------------------------------------------------------------- 扫描入库
@@ -520,7 +749,9 @@ SELECT m.id, m.key, m.code, m.has_code, m.title, m.original_title, m.release_dat
        (SELECT group_concat(g.name, '||') FROM movie_genre mg
           JOIN genres g ON g.id = mg.genre_id WHERE mg.movie_id = m.id) AS genre_str,
        (SELECT group_concat(t.name, '||') FROM movie_tag mt
-          JOIN tags t ON t.id = mt.tag_id WHERE mt.movie_id = m.id) AS tag_str,
+          JOIN tags t ON t.id = mt.tag_id WHERE mt.movie_id = m.id
+            AND COALESCE(mt.suppressed, 0) = 0
+            AND COALESCE(t.hidden, 0) = 0) AS tag_str,
        COALESCE(wp.position, 0) AS progress_seconds,
        COALESCE(wp.duration, 0) AS duration_seconds,
        COALESCE(wp.finished, 0) AS progress_finished,
@@ -659,7 +890,8 @@ def _build_where(params: Dict[str, Any]) -> Tuple[str, List[Any]]:
                         " WHERE mx.movie_id = m.id AND my.name LIKE ?)")
             args.append(pattern)
             subs.append("EXISTS(SELECT 1 FROM movie_tag tx JOIN tags ty ON ty.id = tx.tag_id"
-                        " WHERE tx.movie_id = m.id AND ty.name LIKE ?)")
+                        " WHERE tx.movie_id = m.id AND ty.name LIKE ?"
+                        " AND COALESCE(ty.hidden, 0) = 0)")
             args.append(pattern)
         clauses.append("(" + " OR ".join(subs) + ")")
 
@@ -748,10 +980,11 @@ def _multi_clause(kind: str, value: Any, op: str, args: List[Any]) -> Optional[s
         "tag": ("movie_tag", "tags", "tag_id"),
     }[kind]
     subs: List[str] = []
+    hidden = " AND COALESCE(x.suppressed, 0) = 0" if kind == "tag" else ""
     for n in names:
         subs.append(
             f"EXISTS(SELECT 1 FROM {table[0]} x JOIN {table[1]} y ON y.id = x.{table[2]}"
-            f" WHERE x.movie_id = m.id AND y.name = ?)"
+            f" WHERE x.movie_id = m.id{hidden} AND y.name = ?)"
         )
         args.append(n)
     return "(" + op.join(subs) + ")"
@@ -1001,7 +1234,9 @@ def similar_candidates(conn: sqlite3.Connection, movie_id: int,
     genres = rel_map("SELECT movie_id, g.name AS name FROM movie_genre x "
                      "JOIN genres g ON g.id = x.genre_id WHERE x.movie_id IN (%s)")
     tags = rel_map("SELECT movie_id, t.name AS name FROM movie_tag x "
-                   "JOIN tags t ON t.id = x.tag_id WHERE x.movie_id IN (%s)")
+                   "JOIN tags t ON t.id = x.tag_id WHERE x.movie_id IN (%s) "
+                   "AND COALESCE(x.suppressed, 0) = 0 "
+                   "AND COALESCE(t.hidden, 0) = 0")
     actress = rel_map("SELECT movie_id, a.name AS name FROM movie_actress x "
                        "JOIN actresses a ON a.id = x.actress_id WHERE x.movie_id IN (%s)")
     for r in rows:
@@ -1466,6 +1701,8 @@ def movie_detail(conn: sqlite3.Connection, movie_id: int) -> Optional[Dict[str, 
     row["actresses"] = get_relations(conn, movie_id, "actress")
     row["genres"] = get_relations(conn, movie_id, "genre")
     row["tags"] = get_relations(conn, movie_id, "tag")
+    # 标签明细：分类 / 颜色 / 来源 / 置信度 / 证据，供详情页做来源标识与维护
+    row["tag_items"] = get_tag_items(conn, movie_id)
     # AI 建议标签：影片上的待定建议（JSON），与正式标签分离，不参与检索/统计
     try:
         parsed = json.loads(row.get("tags_ai") or "[]")
@@ -1576,10 +1813,19 @@ def update_movie(conn: sqlite3.Connection, movie_id: int, payload: Dict[str, Any
         sets.append("updated_at = datetime('now','localtime')")
         conn.execute(f"UPDATE movies SET {', '.join(sets)} WHERE id = ?", [*args, movie_id])
 
-    for kind, field in (("actress", "actresses"), ("genre", "genres"), ("tag", "tags")):
+    for kind, field in (("actress", "actresses"), ("genre", "genres")):
         if field in payload:
-            set_relations(conn, movie_id, kind, _split_multi(payload[field]),
-                          source=tag_source if kind == "tag" else "")
+            set_relations(conn, movie_id, kind, _split_multi(payload[field]))
+
+    if "tags" in payload:
+        names = _split_multi(payload["tags"])
+        if tag_source == "scraper":
+            # 只替换解析来源的关联：人工 / 文件名推导 / AI 的标签不会被刮削清空
+            set_tag_links(conn, movie_id, names, origin="scraper", replace_origin=True)
+        elif tag_source == "ai":
+            set_tag_links(conn, movie_id, names, origin="ai", replace_origin=False)
+        else:
+            replace_manual_tags(conn, movie_id, names)
 
 
 # ------------------------------------------------------- 影片删除时的媒体清理
@@ -2253,8 +2499,9 @@ def facets(conn: sqlite3.Connection, limit: int = 300) -> Dict[str, Any]:
             "ORDER BY count DESC, se.name LIMIT ?"),
         "tags": top(
             "SELECT t.name, COUNT(*) AS count FROM movie_tag mt "
-            "JOIN tags t ON t.id = mt.tag_id GROUP BY t.id "
-            "ORDER BY count DESC, t.name LIMIT ?"),
+            "JOIN tags t ON t.id = mt.tag_id WHERE COALESCE(mt.suppressed, 0) = 0 "
+            "AND COALESCE(t.hidden, 0) = 0 "
+            "GROUP BY t.id ORDER BY count DESC, t.name LIMIT ?"),
         "years": query_all(
             conn,
             "SELECT year AS name, year, COUNT(*) AS count FROM movies WHERE year IS NOT NULL "
@@ -2776,16 +3023,11 @@ def batch_update(conn, movie_ids, payload):
             conn.execute("UPDATE movies SET " + ", ".join(sets) + " WHERE id = ?", args)
             updated += 1
         if tags is not None:
-            # 与详情页单个操作一致：在影片已有标签基础上并集追加，而非整体替换
-            cur = {r[0] for r in conn.execute(
-                "SELECT t.name FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id WHERE mt.movie_id = ?",
-                (mid,)).fetchall()}
+            # 批量追加人工标签：不删除其它来源的标签，也不覆盖用户已有的抑制状态
             for t in tags:
-                if t: cur.add(t)
-            conn.execute("DELETE FROM movie_tag WHERE movie_id = ?", (mid,))
-            for t in cur:
-                tid = ensure_tag(conn, t)
-                conn.execute("INSERT OR IGNORE INTO movie_tag(movie_id, tag_id) VALUES(?,?)", (mid, tid))
+                if t:
+                    set_tag_links(conn, mid, [t], origin="manual", locked=1,
+                                  replace_origin=False)
             updated += 1
         genres = payload.get("genres")
         if genres is not None:
@@ -3554,6 +3796,7 @@ def stats_enhanced(conn: sqlite3.Connection) -> Dict[str, Any]:
     tag_cloud = query_all(
         conn,
         "SELECT t.name, COUNT(*) AS count FROM movie_tag mt JOIN tags t ON t.id=mt.tag_id "
+        "WHERE COALESCE(mt.suppressed, 0) = 0 AND COALESCE(t.hidden, 0) = 0 "
         "GROUP BY t.id ORDER BY count DESC LIMIT 80")
     runtime_by_year = query_all(
         conn,
@@ -3879,13 +4122,169 @@ def recommend_movies(conn: sqlite3.Connection, limit: int = 30, seed: int = None
 
 # ----------------------------------------------------------------- 标签字典（已有标签）
 def list_tags(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    """返回所有已存在的标签及其使用次数，用于详情页标签输入建议。"""
+    """返回所有已存在的标签及其使用次数，用于详情页标签输入建议与标签管理器。"""
     rows = conn.execute(
-        "SELECT t.id AS id, t.name AS name, t.source AS source, COUNT(mt.movie_id) AS count "
+        "SELECT t.id AS id, t.name AS name, t.source AS source, t.kind AS kind, "
+        "       t.color AS color, t.text_color AS text_color, t.style AS style, "
+        "       t.description AS description, t.hidden AS hidden, "
+        "       COUNT(mt.movie_id) AS count "
         "FROM tags t LEFT JOIN movie_tag mt ON mt.tag_id = t.id "
+        "  AND COALESCE(mt.suppressed, 0) = 0 "
         "GROUP BY t.id ORDER BY count DESC, t.name"
     ).fetchall()
-    return [{"id": r["id"], "name": r["name"], "source": r["source"] or "", "count": r["count"]} for r in rows]
+    return [{
+        "id": r["id"], "name": r["name"], "source": r["source"] or "",
+        "kind": r["kind"] or "", "color": r["color"] or "",
+        "text_color": r["text_color"] or "", "style": r["style"] or "",
+        "description": r["description"] or "", "hidden": int(r["hidden"] or 0),
+        "count": r["count"],
+    } for r in rows]
+
+
+_ALIAS_NAME_RE = re.compile(r"(\d+\s*[歳岁]|さん$|ちゃん$|くん$)")
+
+
+def _looks_alias(name: Any) -> bool:
+    """旧版 avwiki 把女优化名写成标签：带年龄 / さん / ちゃん 的多半是化名。"""
+    return bool(_ALIAS_NAME_RE.search(norm_name(name)))
+
+
+def _tag_dedupe_key(name: Any) -> str:
+    """标签去重键：先走 concepts 的跨语言规范名，再做大小写/标点归一。"""
+    base = unicodedata.normalize("NFKC", canonical_term(name) or "")
+    base = base.lower()
+    return re.sub(r"[\s\-_/．.。·・:：!！?？#＃()（）\[\]【】]+", "", base)
+
+
+def tag_review(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """标签待整理数据：疑似重复分组、疑似化名、未分类。"""
+    items = list_tags(conn)
+    visible = [x for x in items if not x["hidden"]]
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for item in visible:
+        key = _tag_dedupe_key(item["name"])
+        if key:
+            groups.setdefault(key, []).append(item)
+    duplicates = []
+    for key, group in groups.items():
+        if len(group) < 2:
+            continue
+        target = next((x for x in group if x["name"] == canonical_term(x["name"])), None)
+        if target is None:
+            target = sorted(group, key=lambda x: (-x["count"], x["name"]))[0]
+        duplicates.append({
+            "key": key,
+            "target_id": target["id"],
+            "tags": sorted(group, key=lambda x: (-x["count"], x["name"])),
+        })
+    duplicates.sort(key=lambda g: -sum(x["count"] for x in g["tags"]))
+    aliases = [x for x in visible
+               if x["kind"] in ("topic", "") and _looks_alias(x["name"])]
+    unclassified = [x for x in visible if not x["kind"]]
+    return {
+        "duplicates": duplicates,
+        "aliases": aliases,
+        "unclassified": unclassified,
+        "hidden": len(items) - len(visible),
+    }
+
+
+def set_tags_hidden(conn: sqlite3.Connection, ids: Iterable[Any],
+                    hidden: Any = True) -> Dict[str, Any]:
+    """批量隐藏 / 恢复标签：只影响展示，不删除数据与影片关联。"""
+    clean: List[int] = []
+    for value in ids or []:
+        try:
+            clean.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    if not clean:
+        return {"ok": True, "updated": 0}
+    marks = ",".join("?" * len(clean))
+    cur = conn.execute(
+        f"UPDATE tags SET hidden=? WHERE id IN ({marks})",
+        [1 if hidden else 0, *clean])
+    return {"ok": True, "updated": cur.rowcount}
+
+
+def merge_tags(conn: sqlite3.Connection, source_ids: Iterable[Any],
+               target_id: Any) -> Dict[str, Any]:
+    """把多个标签合并到目标标签：迁移影片关联、合并来源，再删除源标签。"""
+    try:
+        target_id = int(target_id)
+    except (TypeError, ValueError):
+        raise ValueError("目标标签不存在")
+    target = conn.execute("SELECT * FROM tags WHERE id=?", (target_id,)).fetchone()
+    if not target:
+        raise ValueError("目标标签不存在")
+    sources: List[int] = []
+    for value in source_ids or []:
+        try:
+            sid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if sid != target_id and sid not in sources:
+            sources.append(sid)
+    if not sources:
+        return {"ok": True, "merged": 0, "relations": 0}
+
+    relations = 0
+    for sid in sources:
+        src = conn.execute("SELECT * FROM tags WHERE id=?", (sid,)).fetchone()
+        if not src:
+            continue
+        rows = conn.execute(
+            "SELECT movie_id, origin, origins, confidence, evidence, locked, suppressed "
+            "FROM movie_tag WHERE tag_id=?", (sid,)).fetchall()
+        for r in rows:
+            mid = int(r["movie_id"])
+            existing = conn.execute(
+                "SELECT origin, origins, confidence, evidence, locked, suppressed "
+                "FROM movie_tag WHERE movie_id=? AND tag_id=?",
+                (mid, target_id)).fetchone()
+            if existing:
+                merged = _parse_tag_origins(
+                    existing["origins"], existing["origin"],
+                    existing["confidence"], existing["evidence"])
+                extra = _parse_tag_origins(
+                    r["origins"], r["origin"], r["confidence"], r["evidence"])
+                for base, entry in extra.items():
+                    cur = merged.get(base)
+                    if cur is None or int(entry.get("c") or 0) > int(cur.get("c") or 0):
+                        merged[base] = entry
+                best = _strongest_origin(merged)
+                locked = max(int(existing["locked"] or 0), int(r["locked"] or 0))
+                suppressed = (1 if int(existing["suppressed"] or 0)
+                              and int(r["suppressed"] or 0) else 0)
+                conn.execute(
+                    "UPDATE movie_tag SET origin=?, origins=?, confidence=?, evidence=?, "
+                    "locked=?, suppressed=?, updated_at=datetime('now','localtime') "
+                    "WHERE movie_id=? AND tag_id=?",
+                    (best["o"], _dump_origins(merged), int(best.get("c") or 0),
+                     str(best.get("e") or ""), locked, suppressed, mid, target_id))
+                conn.execute(
+                    "DELETE FROM movie_tag WHERE movie_id=? AND tag_id=?", (mid, sid))
+            else:
+                conn.execute(
+                    "UPDATE movie_tag SET tag_id=? WHERE movie_id=? AND tag_id=?",
+                    (target_id, mid, sid))
+            relations += 1
+        # 目标没有外观 / 说明时，顺手继承源标签的
+        fields: List[str] = []
+        values: List[Any] = []
+        if not target["color"] and src["color"]:
+            fields += ["color=?", "text_color=?"]
+            values += [src["color"], src["text_color"] or ""]
+        if not target["description"] and src["description"]:
+            fields.append("description=?")
+            values.append(src["description"])
+        if fields:
+            conn.execute(f"UPDATE tags SET {', '.join(fields)} WHERE id=?",
+                         [*values, target_id])
+            target = conn.execute("SELECT * FROM tags WHERE id=?", (target_id,)).fetchone()
+        conn.execute("DELETE FROM movie_tag WHERE tag_id=?", (sid,))
+        conn.execute("DELETE FROM tags WHERE id=?", (sid,))
+    return {"ok": True, "merged": len(sources), "relations": relations}
 
 
 def promote_ai_tags(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any]) -> Dict[str, Any]:
@@ -3896,12 +4295,7 @@ def promote_ai_tags(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any
         name = norm_name(raw)
         if not name:
             continue
-        row = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
-        if row:
-            tid = row["id"]
-        else:
-            tid = conn.execute("INSERT INTO tags(name, source) VALUES(?, 'ai')", (name,)).lastrowid
-        conn.execute("INSERT OR IGNORE INTO movie_tag(movie_id, tag_id) VALUES(?, ?)", (movie_id, tid))
+        set_tag_links(conn, movie_id, [name], origin="ai", replace_origin=False)
         promoted.append(name)
     try:
         pending = json.loads(conn.execute("SELECT tags_ai FROM movies WHERE id = ?", (movie_id,)).fetchone()[0] or "[]")
@@ -3918,7 +4312,10 @@ def cleanup_tags_by_source(conn: sqlite3.Connection, source: str) -> Dict[str, A
     source = (source or "").strip()
     if not source:
         raise ValueError("必须指定要清理的来源")
-    ids = [r["id"] for r in conn.execute("SELECT id FROM tags WHERE source = ?", (source,)).fetchall()]
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM tags WHERE source = ? AND id NOT IN "
+        "(SELECT tag_id FROM movie_tag WHERE COALESCE(locked, 0) = 1)",
+        (source,)).fetchall()]
     for tid in ids:
         conn.execute("DELETE FROM movie_tag WHERE tag_id = ?", (tid,))
     conn.execute("DELETE FROM tags WHERE source = ?", (source,))
@@ -3965,6 +4362,143 @@ def delete_tag(conn: sqlite3.Connection, name: str) -> Dict[str, Any]:
     conn.execute("DELETE FROM movie_tag WHERE tag_id=?", (tid,))
     conn.execute("DELETE FROM tags WHERE id=?", (tid,))
     return {"ok": True}
+
+
+def _clean_tag_kind(value: Any) -> str:
+    kind = str(value or "").strip()
+    if kind not in TAG_KINDS:
+        raise ValueError("未知的标签分类")
+    return kind
+
+
+def _clean_tag_color(value: Any) -> str:
+    color = str(value or "").strip()
+    if color and not _COLOR_RE.match(color):
+        raise ValueError("颜色格式不正确")
+    return color
+
+
+def update_tag(conn: sqlite3.Connection, tag_id: int,
+               patch: Dict[str, Any]) -> Dict[str, Any]:
+    """更新标签的分类 / 外观 / 说明。只写入显式传入的字段。"""
+    row = conn.execute("SELECT id FROM tags WHERE id=?", (tag_id,)).fetchone()
+    if not row:
+        raise ValueError("标签不存在")
+    fields: List[str] = []
+    values: List[Any] = []
+    if "kind" in patch:
+        fields.append("kind=?")
+        values.append(_clean_tag_kind(patch.get("kind")))
+    for key in ("color", "text_color"):
+        if key in patch:
+            fields.append(f"{key}=?")
+            values.append(_clean_tag_color(patch.get(key)))
+    if "style" in patch:
+        style = str(patch.get("style") or "").strip()
+        if style not in _TAG_STYLES:
+            raise ValueError("未知的标签样式")
+        fields.append("style=?")
+        values.append(style)
+    if "description" in patch:
+        fields.append("description=?")
+        values.append(str(patch.get("description") or "").strip()[:200])
+    if "hidden" in patch:
+        fields.append("hidden=?")
+        values.append(1 if patch.get("hidden") else 0)
+    if not fields:
+        return {"ok": True, "changed": 0}
+    values.append(tag_id)
+    conn.execute(f"UPDATE tags SET {', '.join(fields)} WHERE id=?", values)
+    return {"ok": True, "changed": 1}
+
+
+def classify_tags(conn: sqlite3.Connection, ids: Iterable[Any],
+                  kind: Any) -> Dict[str, Any]:
+    """批量归类：把选中的标签统一改成同一分类。"""
+    clean_kind = _clean_tag_kind(kind)
+    clean_ids: List[int] = []
+    for value in ids or []:
+        try:
+            clean_ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    if not clean_ids:
+        return {"ok": True, "updated": 0}
+    marks = ",".join("?" * len(clean_ids))
+    cur = conn.execute(
+        f"UPDATE tags SET kind=? WHERE id IN ({marks})", [clean_kind, *clean_ids])
+    return {"ok": True, "updated": cur.rowcount}
+
+
+_TAG_ORIGIN_BY_KIND = {"meta": "scraper", "topic": "scraper", "custom": "manual",
+                       "derived": "filename", "ai": "ai"}
+_TAG_KIND_BY_ORIGIN = {"manual": "custom", "scraper": "meta", "filename": "derived", "ai": "ai"}
+
+
+def init_tag_kinds(conn: sqlite3.Connection, kind: Any = "meta",
+                   backfill_origin: Any = True) -> Dict[str, Any]:
+    """初始化历史标签：给未分类标签归类，并把旧关联补上来源。
+
+    有明确来源的标签按来源归类（人工 > 刮削 > 文件名 > AI），
+    完全没有来源线索的按调用方选择（默认「刮削」，历史标签主要来自刮削）。
+    只补 origin 为空的历史关联，不覆盖已有来源。
+    """
+    target = _clean_tag_kind(kind)
+    if not target:
+        raise ValueError("请选择要初始化成的分类")
+    rows = conn.execute(
+        "SELECT id FROM tags WHERE COALESCE(kind,'')=''").fetchall()
+    if not rows:
+        return {"ok": True, "updated": 0, "relations": 0}
+    kinds: Dict[str, int] = {}
+    for row in rows:
+        tag_id = row["id"]
+        origins = [x["origin"] for x in conn.execute(
+            "SELECT DISTINCT origin FROM movie_tag WHERE tag_id=? AND COALESCE(origin,'')<>''",
+            (tag_id,)) if x["origin"]]
+        best = next((o for o in ("manual", "scraper", "filename", "ai") if o in origins), "")
+        resolved = _TAG_KIND_BY_ORIGIN.get(best, target)
+        conn.execute("UPDATE tags SET kind=? WHERE id=?", (resolved, tag_id))
+        kinds[resolved] = kinds.get(resolved, 0) + 1
+
+    relations = 0
+    if backfill_origin:
+        # 覆盖所有已分类标签的旧关联：包括这次刚初始化的和此前已归类的（如文件名标签）
+        for row in conn.execute(
+                "SELECT id, kind FROM tags WHERE COALESCE(kind,'')<>''").fetchall():
+            origin = _TAG_ORIGIN_BY_KIND.get(row["kind"])
+            if not origin:
+                continue
+            payload = json.dumps([{"o": origin, "c": 0, "e": ""}], ensure_ascii=False)
+            cur = conn.execute(
+                "UPDATE movie_tag SET origin=?, origins=?, "
+                "updated_at=datetime('now','localtime') "
+                "WHERE tag_id=? AND COALESCE(origin,'')=''",
+                (origin, payload, row["id"]))
+            relations += cur.rowcount
+    return {"ok": True, "updated": len(rows), "relations": relations, "kinds": kinds}
+
+
+def set_tag_state(conn: sqlite3.Connection, movie_id: int, tag_id: int,
+                  locked: Any = None, suppressed: Any = None) -> Dict[str, Any]:
+    """用户对「某部影片的某个标签」表态：固定（不被自动流程覆盖）或忽略（不再自动加回）。"""
+    row = conn.execute(
+        "SELECT locked, suppressed FROM movie_tag WHERE movie_id=? AND tag_id=?",
+        (movie_id, tag_id)).fetchone()
+    if not row:
+        raise LookupError("标签关联不存在")
+    new_locked = int(row["locked"] or 0) if locked is None else (1 if locked else 0)
+    new_suppressed = (int(row["suppressed"] or 0) if suppressed is None
+                      else (1 if suppressed else 0))
+    if new_suppressed:
+        # 忽略后不再视为用户固定，避免下次重算把它当成必须保留的标签
+        new_locked = 0
+    if locked is not None or suppressed is not None:
+        conn.execute(
+            "UPDATE movie_tag SET locked=?, suppressed=?, "
+            "updated_at=datetime('now','localtime') WHERE movie_id=? AND tag_id=?",
+            (new_locked, new_suppressed, movie_id, tag_id))
+    return {"ok": True, "locked": new_locked, "suppressed": new_suppressed}
 
 
 # ----------------------------------------------------------------- 预览图墙（ffmpeg 抽帧）

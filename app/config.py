@@ -655,6 +655,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # 启动即遮挡：打开页面先显示遮挡层，需手动解锁
         "lock_on_start": False,
     },
+    # 文件名推导标签（与刮削元数据分开，带置信度，可被用户忽略）
+    "tags": {
+        # 扫描 / 回填时是否根据文件名生成标签
+        "derive_enabled": True,
+        # 低于该置信度（0-100）的推导结果不入库，避免低频误报淹没标签
+        "min_confidence": 30,
+        # 单条内置规则覆盖，如 {"sub_cn": {"enabled": false}, "ltx_ai": {"confidence": 70}}
+        "rules": {},
+        # 追加 / 覆盖国产厂牌词表：{"文件名里的词": "标签名"}
+        "extra_studios": {},
+        # 追加 / 覆盖国产番号前缀：{"XK": "星空传媒"}；按「前缀 + 数字」边界匹配
+        "extra_codes": {},
+    },
 }
 
 

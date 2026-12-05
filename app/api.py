@@ -52,6 +52,7 @@ from .routers import markers as _markers_api        # noqa: E402
 from .routers import metatube as _metatube_api      # noqa: E402
 from .routers import subscriptions as _subscriptions_api  # noqa: E402
 from .routers import subtitles as _subtitles_api    # noqa: E402
+from .routers import tags as _tags_api              # noqa: E402
 
 router.include_router(_adcheck_api.router)
 router.include_router(_covers_api.router)
@@ -61,6 +62,7 @@ router.include_router(_markers_api.router)
 router.include_router(_metatube_api.router)
 router.include_router(_subscriptions_api.router)
 router.include_router(_subtitles_api.router)
+router.include_router(_tags_api.router)
 
 #: 在线字幕来源的展示名（登记时存的是 provider id，打分与配置都按 id 走）
 _ONLINE_SUB_LABELS = {

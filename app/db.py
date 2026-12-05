@@ -89,7 +89,17 @@ CREATE TABLE IF NOT EXISTS actresses (
 CREATE TABLE IF NOT EXISTS genres  (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS studios (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS series  (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS tags    (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    source TEXT DEFAULT '',
+    kind TEXT DEFAULT '',
+    color TEXT DEFAULT '',
+    text_color TEXT DEFAULT '',
+    style TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    hidden INTEGER DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS movie_actress (
     movie_id   INTEGER NOT NULL REFERENCES movies(id)    ON DELETE CASCADE,
@@ -104,6 +114,13 @@ CREATE TABLE IF NOT EXISTS movie_genre (
 CREATE TABLE IF NOT EXISTS movie_tag (
     movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
     tag_id   INTEGER NOT NULL REFERENCES tags(id)   ON DELETE CASCADE,
+    origin TEXT DEFAULT '',
+    origins TEXT DEFAULT '',
+    confidence INTEGER DEFAULT 0,
+    evidence TEXT DEFAULT '',
+    locked INTEGER DEFAULT 0,
+    suppressed INTEGER DEFAULT 0,
+    updated_at TEXT DEFAULT '',
     PRIMARY KEY (movie_id, tag_id)
 );
 
@@ -348,10 +365,57 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "skip_outro" not in movie_cols:
         conn.execute("ALTER TABLE movies ADD COLUMN skip_outro REAL DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_embedzh ON movies(embed_sub_zh)")
-    # 标签来源：'' = 人工 / 未知，'ai' = AI 建议转正时创建（供标签管理器批量清理）
+    # 标签来源：'' = 人工 / 未知，'ai' = AI 建议转正时创建，'scraper' = 刮削创建
     tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(tags)").fetchall()}
     if "source" not in tag_cols:
         conn.execute("ALTER TABLE tags ADD COLUMN source TEXT DEFAULT ''")
+    # 标签分类与外观：kind = meta（刮削元数据）/ topic（旧版标题话题）/ custom（人工）
+    # / derived（文件名推导）/ ai，空值表示历史未分类。颜色 / 样式由用户自定义，
+    # 空值走前端按 kind 的默认外观。
+    for _col, _ddl in (
+        ("kind", "TEXT DEFAULT ''"),
+        ("color", "TEXT DEFAULT ''"),
+        ("text_color", "TEXT DEFAULT ''"),
+        ("style", "TEXT DEFAULT ''"),
+        ("description", "TEXT DEFAULT ''"),
+        ("hidden", "INTEGER DEFAULT 0"),
+    ):
+        if _col not in tag_cols:
+            conn.execute(f"ALTER TABLE tags ADD COLUMN {_col} {_ddl}")
+    # 历史来源尽量归位；source='' 的历史标签无法可靠区分人工/刮削，保留未分类。
+    conn.execute("UPDATE tags SET kind = 'ai' WHERE (kind IS NULL OR kind = '') AND source = 'ai'")
+    conn.execute("UPDATE tags SET kind = 'meta' WHERE (kind IS NULL OR kind = '') AND source = 'scraper'")
+    # 影片-标签关联的溯源：origin 记录最初/最强来源，confidence 用于文件名推导，
+    # evidence 保存匹配证据，locked 表示用户确认过，suppressed 表示用户主动隐藏（自动流程不得再添加）。
+    mt_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_tag)").fetchall()}
+    for _col, _ddl in (
+        ("origin", "TEXT DEFAULT ''"),
+        ("origins", "TEXT DEFAULT ''"),
+        ("confidence", "INTEGER DEFAULT 0"),
+        ("evidence", "TEXT DEFAULT ''"),
+        ("locked", "INTEGER DEFAULT 0"),
+        ("suppressed", "INTEGER DEFAULT 0"),
+        ("updated_at", "TEXT DEFAULT ''"),
+    ):
+        if _col not in mt_cols:
+            conn.execute(f"ALTER TABLE movie_tag ADD COLUMN {_col} {_ddl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_tag_tag ON movie_tag(tag_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tags_kind ON tags(kind)")
+    # 一次性迁移：旧版 avwiki 把标题话题 / 化名写进 tags（source 为空），
+    # 它们不是官方元数据，归到 topic（标题话题），避免和 JavBus 类型或手动标签混淆。
+    # 只处理「全部关联都是无置信度的 scraper 来源」的历史标签：这是旧版初始化留下的
+    # 精确特征，不会误伤用户手动改成 meta 的标签。必须放在 movie_tag 列补齐之后执行。
+    # 用 user_version 做幂等标记。
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+        conn.execute(
+            "UPDATE tags SET kind = 'topic' "
+            "WHERE kind = 'meta' AND COALESCE(source, '') = '' "
+            "  AND EXISTS(SELECT 1 FROM movie_tag mt WHERE mt.tag_id = tags.id) "
+            "  AND NOT EXISTS(SELECT 1 FROM movie_tag mt WHERE mt.tag_id = tags.id "
+            "                 AND (COALESCE(mt.origin, '') <> 'scraper' "
+            "                      OR COALESCE(mt.confidence, 0) <> 0 "
+            "                      OR COALESCE(mt.evidence, '') <> ''))")
+        conn.execute("PRAGMA user_version = 1")
     file_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_files)").fetchall()}
     if "quick_hash" not in file_cols:
         conn.execute("ALTER TABLE movie_files ADD COLUMN quick_hash INTEGER DEFAULT 0")

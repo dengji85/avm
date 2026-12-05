@@ -258,6 +258,7 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
 
     # 4) 阶段二：主线程串行写库，避免同番号竞态
     added = updated = unchanged = errors = 0
+    touched_ids = set()
     conn = connect()
     try:
         for r in parsed_items:
@@ -267,6 +268,13 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
                                    sub_tracks=r.get("sub_tracks") or "",
                                    sub_probe_at=r.get("sub_at") or "")
                 conn.commit()
+                try:
+                    from . import store as _store
+                    mid = _store.movie_id_by_key(conn, r["parsed"].get("key"))
+                    if mid:
+                        touched_ids.add(mid)
+                except Exception:
+                    pass
                 if act == "added":
                     added += 1
                 elif act == "updated":
@@ -276,6 +284,18 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
             except Exception:
                 errors += 1
             SCAN.update(added=added, updated=updated, scanned=len(parsed_items), errors=errors)
+
+        # 4.1) 文件名推导标签：按影片汇总全部文件后统一重算，
+        #      只替换 origin='filename' 的关联，不碰人工 / 刮削 / 用户隐藏的标签。
+        if touched_ids:
+            SCAN.update(phase="tags", current="正在根据文件名生成标签…")
+            from . import tag_rules
+            for mid in touched_ids:
+                try:
+                    tag_rules.apply_for_movie(conn, mid, cfg=cfg)
+                except Exception:
+                    pass
+            conn.commit()
     finally:
         conn.close()
 
