@@ -4,7 +4,8 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> ·
-  <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a>
+  <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> ·
+  <a href="https://dengji85.github.io/avm/">官网</a>
 </p>
 
 <p align="center">
