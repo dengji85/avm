@@ -1,138 +1,118 @@
-(() => {
-  const nav = document.getElementById('nav');
-  const navToggle = nav.querySelector('.nav-toggle');
+/* ============================================================
+   片匣 AVM · 官网交互
+   ============================================================ */
+(function () {
+  'use strict';
 
-  const onScroll = () => {
-    nav.classList.toggle('scrolled', window.scrollY > 10);
-  };
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---------- 1. 年份 ---------- */
+  var yearEl = document.getElementById('year');
+  if (yearEl) yearEl.textContent = String(new Date().getFullYear());
+
+  /* ---------- 2. 顶栏：滚动状态 + 章节高亮 ---------- */
+  var topbar = document.getElementById('topbar');
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav a[href^="#"]'));
+  var sections = navLinks
+    .map(function (a) { return document.querySelector(a.getAttribute('href')); })
+    .filter(Boolean);
+
+  function onScroll() {
+    if (topbar) topbar.classList.toggle('is-stuck', window.scrollY > 12);
+
+    var probe = window.scrollY + window.innerHeight * 0.32;
+    var current = null;
+    sections.forEach(function (s) {
+      if (s.offsetTop <= probe) current = s;
+    });
+    navLinks.forEach(function (a) {
+      var on = current && a.getAttribute('href') === '#' + current.id;
+      a.classList.toggle('is-active', !!on);
+    });
+  }
+
+  var ticking = false;
+  window.addEventListener('scroll', function () {
+    if (ticking) return;
+    ticking = true;
+    window.requestAnimationFrame(function () { onScroll(); ticking = false; });
+  }, { passive: true });
   onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
 
-  const closeMenu = () => {
-    nav.classList.remove('open');
-    navToggle.setAttribute('aria-expanded', 'false');
-    navToggle.setAttribute('aria-label', '打开菜单');
-  };
+  /* ---------- 3. 移动端菜单 ---------- */
+  var menuBtn = document.querySelector('.menu-toggle');
+  var nav = document.getElementById('nav');
+  if (menuBtn && nav) {
+    menuBtn.addEventListener('click', function () {
+      var open = nav.classList.toggle('is-open');
+      menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    nav.addEventListener('click', function (e) {
+      if (e.target.closest('a')) {
+        nav.classList.remove('is-open');
+        menuBtn.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
 
-  navToggle.addEventListener('click', () => {
-    const open = nav.classList.toggle('open');
-    navToggle.setAttribute('aria-expanded', String(open));
-    navToggle.setAttribute('aria-label', open ? '关闭菜单' : '打开菜单');
-  });
-
-  nav.querySelectorAll('.nav-links a').forEach((link) => {
-    link.addEventListener('click', closeMenu);
-  });
-
-  document.addEventListener('click', (event) => {
-    if (!nav.contains(event.target)) closeMenu();
-  });
-
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeMenu();
-  });
-
-  /* 滚动揭示 */
-  const reveals = Array.from(document.querySelectorAll('.reveal'));
-  if ('IntersectionObserver' in window) {
-    const observer = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        entry.target.classList.add('in');
-        observer.unobserve(entry.target);
-      });
-    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
-    reveals.forEach((el) => observer.observe(el));
+  /* ---------- 4. 滚动揭示 ---------- */
+  var revealEls = Array.prototype.slice.call(document.querySelectorAll('.reveal'));
+  if (reduceMotion || !('IntersectionObserver' in window)) {
+    revealEls.forEach(function (el) { el.classList.add('is-in'); });
   } else {
-    reveals.forEach((el) => el.classList.add('in'));
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var el = entry.target;
+        var delay = parseFloat(el.style.getPropertyValue('--d') || '0');
+        el.style.transitionDelay = delay + 's';
+        el.classList.add('is-in');
+        io.unobserve(el);
+      });
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.06 });
+    revealEls.forEach(function (el) { io.observe(el); });
   }
 
-  /* 复制命令 */
-  document.querySelectorAll('.copy-btn').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const target = document.getElementById(button.dataset.copyTarget);
-      if (!target) return;
-      const text = target.textContent.trim();
-      let ok = false;
-      try {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      } catch (error) {
-        const area = document.createElement('textarea');
-        area.value = text;
-        area.setAttribute('readonly', '');
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.appendChild(area);
-        area.select();
-        try {
-          ok = document.execCommand('copy');
-        } catch (fallbackError) {
-          ok = false;
-        }
-        area.remove();
+  /* ---------- 5. 复制命令 ---------- */
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var src = document.getElementById(btn.getAttribute('data-copy'));
+      if (!src) return;
+      var text = src.textContent;
+      var flash = function (label, ok) {
+        var old = btn.textContent;
+        btn.textContent = label;
+        btn.classList.toggle('is-done', ok);
+        btn.classList.toggle('is-fail', !ok);
+        window.setTimeout(function () {
+          btn.textContent = old;
+          btn.classList.remove('is-done');
+          btn.classList.remove('is-fail');
+        }, 1600);
+      };
+      var fail = function () { flash('复制失败', false); };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(
+          function () { flash('已复制', true); },
+          function () { legacyCopy(text, function (ok) { ok ? flash('已复制', true) : fail(); }); }
+        );
+      } else {
+        legacyCopy(text, function (ok) { ok ? flash('已复制', true) : fail(); });
       }
-      if (!ok) return;
-
-      const label = button.querySelector('span');
-      const original = label.textContent;
-      button.classList.add('copied');
-      label.textContent = '已复制';
-      window.setTimeout(() => {
-        button.classList.remove('copied');
-        label.textContent = original;
-      }, 1600);
     });
   });
 
-  /* 截图灯箱 */
-  const dialog = document.getElementById('lightbox');
-  const lightboxImage = document.getElementById('lightbox-img');
-  const lightboxCaption = document.getElementById('lightbox-caption');
-
-  document.querySelectorAll('.shot').forEach((shot) => {
-    shot.addEventListener('click', () => {
-      if (!dialog || typeof dialog.showModal !== 'function') {
-        window.open(shot.dataset.img, '_blank', 'noopener');
-        return;
-      }
-      const source = shot.querySelector('img');
-      lightboxImage.src = shot.dataset.img;
-      lightboxImage.alt = source ? source.alt : '';
-      lightboxCaption.textContent = shot.dataset.caption || '';
-      dialog.showModal();
-    });
-  });
-
-  if (dialog) {
-    dialog.addEventListener('click', (event) => {
-      if (event.target === dialog) dialog.close();
-    });
-    dialog.querySelector('.lightbox-close').addEventListener('click', () => dialog.close());
-    dialog.addEventListener('close', () => {
-      lightboxImage.src = '';
-    });
-  }
-
-  /* 年份 */
-  const year = document.getElementById('year');
-  if (year) year.textContent = String(new Date().getFullYear());
-
-  /* 首屏窗口的轻微视差（仅桌面 + 非减少动态） */
-  const stage = document.querySelector('.hero-visual');
-  const finePointer = window.matchMedia('(pointer: fine)').matches;
-  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (stage && finePointer && !reduceMotion) {
-    const windowEl = stage.querySelector('.window');
-    stage.addEventListener('pointermove', (event) => {
-      const rect = stage.getBoundingClientRect();
-      const x = (event.clientX - rect.left) / rect.width - 0.5;
-      const y = (event.clientY - rect.top) / rect.height - 0.5;
-      windowEl.style.transform =
-        `rotateY(${(-7 + x * 4).toFixed(2)}deg) rotateX(${(2.5 - y * 3).toFixed(2)}deg)`;
-    });
-    stage.addEventListener('pointerleave', () => {
-      windowEl.style.transform = '';
-    });
+  function legacyCopy(text, done) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    document.body.removeChild(ta);
+    done(ok);
   }
 })();
