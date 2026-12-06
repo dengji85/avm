@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.18.0-1f6feb" alt="version"/>
+  <img src="https://img.shields.io/badge/version-1.19.0-1f6feb" alt="version"/>
   <img src="https://img.shields.io/badge/Python-3.11-3776ab" alt="Python 3.11"/>
   <img src="https://img.shields.io/badge/FastAPI-009688" alt="FastAPI"/>
   <img src="https://img.shields.io/badge/Vue%203%20%2F%20Vite-42b883" alt="Vue 3"/>
@@ -38,11 +38,13 @@
 
 | 领域 | 能力 |
 | --- | --- |
-| **建库识别** | 递归扫描、番号归一（`IRO061C` → `IRO-061`）、字幕/无码/VR/分卷标记识别；多版本归并 + 内容级去重 |
-| **元数据** | 可插拔刮削源（JavBus / JavDB / AV-Wiki / FC2 / 本地 NFO / 自定义规则）跨源回退；封面、竖版海报、女优资料、NFO 双向归档 |
+| **建库识别** | 递归扫描、番号归一（`IRO061C` → `IRO-061`）、按文件名逐文件认出版本特征（中文字幕 / 无码 / 流出 / LTX 破解 / 4K / VR）并落成标签、字幕/VR/分卷标记识别；多版本归并 + 内容级去重 |
+| **标签体系** | 五种来源分级（刮削元数据 / avwiki 标题话题 / 我的标签 / 文件名推测 / AI 建议）并记录置信度与证据；标签合并可撤销、可隐藏、可上色、可按父子层级查看；「待整理」页集中列出疑似重复与未分类项；整库按文件名重算 |
+| **元数据** | 可插拔刮削源（JavBus / JavDB / AV-Wiki / FC2 / 本地 NFO / 自定义规则）跨源回退；封面、竖版海报、女优资料、NFO 双向归档；刮削预览（逐字段对比来源后再写入）、15 个字段可锁定 |
 | **检索策展** | 分面筛选、全文搜索、女优墙、标签云、智能片单、相似推荐、键盘流操作 |
 | **播放观看** | 网页播放本地文件 / `.strm` / HLS；续播、播放队列、系统播放器监控、年度回顾；字幕匹配、AI 翻译与时间轴校准 |
-| **在线来源** | 来源管理与失效自愈、浏览器插件一键入库、观看心跳与断网补报、文本批量导入番号、统一代理出口 |
+| **在线来源** | 来源管理与失效自愈、浏览器插件一键入库、插件采集页面元数据、观看心跳与断网补报、文本批量导入番号、统一代理出口 |
+| **AI 助手** | 工具分层（只读 / 起草 / 执行）；所有写操作先生成带差异对比的变更单，点「应用」才写入且可撤销；变更记录只读可查 |
 | **维护整理** | 数据健康体检、来源体检、定时增量扫描、NFO/CSV 导出 |
 | **访问隐私** | 令牌 + HttpOnly 会话、TOTP、隐私锁、局域网扫码、反代鉴权；默认不联网上报，四语言界面 |
 
@@ -73,7 +75,7 @@
 
 ### ① Windows 单文件（最省事）
 
-从 **[Releases](https://github.com/dengji85/avm/releases/latest)** 下载 `AVM-1.18.0.exe` → 放到任意目录双击启动 → 用 `data/access_token.txt` 里的令牌登录。升级只需替换 exe，`data/` 原地保留。
+从 **[Releases](https://github.com/dengji85/avm/releases/latest)** 下载 `AVM-1.19.0.exe` → 放到任意目录双击启动 → 用 `data/access_token.txt` 里的令牌登录。升级只需替换 exe，`data/` 原地保留。
 
 ### ② Docker / NAS（推荐常驻）
 
@@ -86,7 +88,7 @@ docker run -d --name avm \
 ```
 
 也可直接用 [`docker-compose.yml`](docker-compose.yml)：`docker compose pull && docker compose up -d`。
-镜像标签：`latest`（稳定）· `latest-full`（含语音依赖，仅 amd64）· `main`（最新构建）· `1.18.0`（固定版本）。
+镜像标签：`latest`（稳定）· `latest-full`（含语音依赖，仅 amd64）· `main`（最新构建）· `1.19.0`（固定版本）。
 首次令牌：`docker compose exec avm cat /data/access_token.txt`；媒体目录填**容器内路径**（如 `/media`）。详见 [Docker 部署指南](docs/Docker部署.md)。
 
 ### ③ 源码运行（开发）
@@ -164,7 +166,7 @@ python -m compileall -q app                                        # 语法检�
 python -c "from app.main import app; print(len(app.openapi()['paths']))"   # 路由干跑
 cd web_src && npm run build                                       # 前端构建
 python run.py scan --full / dedupe / stats / export / organize / mcp / ai-check / web-check
-python build.py                                                   # → dist/AVM-1.18.0.exe
+python build.py                                                   # → dist/AVM-1.19.0.exe
 ```
 
 > 项目**目前没有单元测试框架**，CI 只做多架构镜像与 Release 构建；正确性依赖编译检查、OpenAPI 干跑、前端构建与真实浏览器验证。开发约定见 [AGENTS.md](AGENTS.md) 与 [开发文档](docs/开发文档.md)。

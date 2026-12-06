@@ -8,7 +8,7 @@
 
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.18.0-1f6feb.svg"/>
+  <img src="https://img.shields.io/badge/version-1.19.0-1f6feb.svg"/>
   <img src="https://img.shields.io/badge/backend-FastAPI-009688.svg"/>
   <img src="https://img.shields.io/badge/frontend-Vue%203%20%2F%20Vite-42b883.svg"/>
   <img src="https://img.shields.io/badge/database-SQLite-003b57.svg"/>
@@ -70,6 +70,13 @@ In one sentence: **your collection deserves a proper "library", not just a pile 
 - **🔍 Non-standard ID recognition**: names like `IRO061C`, `SONE-760CH`, `300MAAN-123` — "letters glued to digits, with version tails" — are normalized to `IRO-061` / `SONE-760`, and automatically tag subtitle (`-C`) / uncensored (`-U`) / VR / 4K / multi-part.
 - **🧹 Multi-version merge + content dedup**: uncensored/censored/director's cut/subtitled are auto-grouped into one title; precise duplicates identified by "size + content hash". **Obvious splits (`-cd1`/`(1)`/`-a`) are recognized as a set and never misjudged as duplicates or wrongly deleted.**
 - **🖼 Metadata scraping**: pluggable data sources (JavBus / JavDB / AV-Wiki / local `.nfo` / custom JSON·HTML rules) fill in cover, actresses, genres, series, studio, rating, synopsis; manual entry works when scraping fails.
+- **🎠 Per-file version detection from filenames**: subtitles, uncensored, leaks, LTX cracks, 4K and VR are now recognized per file and turned into tags (previously only a coarse "does this have subtitles" flag, so multiple versions of one title were indistinguishable); it runs automatically while scanning, and you can recompute the whole library at any time with progress and cancel.
+- **🏷 Tag system with provenance**: every tag records where it came from (scraped / title topic / yours / derived from filename / AI suggestion) plus its confidence and evidence. Tags can be merged (and the merge undone), hidden, colored, and viewed as a parent-child tree; a "To-do" page collects suspected duplicates and unclassified tags. Recompute all filename-derived tags library-wide at any time.
+- **🔒 Per-field locking**: 15 fields (title, synopsis, release date, director, runtime, rating, studio, publisher, series, actresses, genres, tags, cover, fanart) can each be locked so no future scrape overwrites them.
+- **👁 Scrape preview**: see what each source would change before it touches your library — per-field diffs and which source provided which value; pick exactly the fields to apply.
+- **🤝 AI with proposal rights only**: the assistant can look things up and draft changes, but every write goes through a diff card you must approve; applied changes can be undone, and the AI center keeps a read-only log of everything it drafted.
+- **📥 Plugin metadata capture**: on a site page, the browser companion can pre-fill the ID, title, date, studio, series, actresses, genres, tags, cover and synopsis for you to edit and save straight into the library.
+
 - **🤖 Optional AI enhancement**: compatible with any OpenAI-protocol endpoint (cloud key or local Ollama, key-free); auto-degrades when disabled. A ✨ assistant bubble works on any page: natural-language movie search, synopsis/tag generation, subtitle translation, plot Q&A with timestamp citations, and **library Q&A** (taste profile / watch stats / library health — stats run locally, the model only parses your question, library data never leaves the machine).
 - **📺 Zero-config playback monitoring**: hand a file to VLC / PotPlayer / MPC / mpv and the background auto-records "how long watched, where stopped, finished or not"; resume progress, similar recommendations, and "my viewing" preference analysis so the next pick is easy.
 - **🩺 Data health checkup**: six media issues (missing file / incomplete parts / missing cover / placeholder image / unrecognized ID / suspected duplicate) + four low-quality screenings (ad samples / low bitrate / inferior same-ID version / corrupted), one-click keep-best and clean-up.
