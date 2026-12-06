@@ -119,13 +119,64 @@ def _build_dst(template: str, m: dict, f: dict, root: str) -> Path:
     code = m.get("code") or "unknown"
     title = _safe(m.get("title") or code)
     studio = _safe(m.get("studio") or "Unknown")
+    actresses = [str(a) for a in (m.get("actresses") or []) if str(a).strip()]
+    actress = _safe(actresses[0]) if actresses else "Unknown"
+    all_actresses = _safe(" / ".join(actresses)) if actresses else "Unknown"
     prefix = code.split("-")[0] if "-" in code else code
     ext = Path(f["path"]).suffix
     part = f.get("part") or 1
     suffix = f"-{part}" if part and part > 1 else ""
-    dst_dir = template.format(studio=studio, code=code, title=title, prefix=prefix)
+    dst_dir = template.format(studio=studio, code=code, title=title, prefix=prefix,
+                              actress=actress, actresses=all_actresses)
     dst_name = f"{code}{suffix}{ext}"
     return Path(root) / dst_dir / dst_name
+
+
+#: 整理时可一并复制的字幕（按语言筛选用）
+_SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".txt"}
+_ZH_SUB_HINTS = ("中字", "中文", "简体", "繁体", "chs", "cht", "zh", "cn", "chinese", "gb", "big5")
+
+
+def _is_zh_sub(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(token in low for token in _ZH_SUB_HINTS)
+
+
+def _sidecar_subtitles(video: Path, scope: str) -> list:
+    """找出与视频同名的外挂字幕；scope = none / zh / all。"""
+    if scope == "none":
+        return []
+    out = []
+    stem = video.stem.lower()
+    try:
+        entries = list(video.parent.iterdir())
+    except OSError:
+        return out
+    for p in entries:
+        try:
+            if not p.is_file() or p.suffix.lower() not in _SUB_EXTS:
+                continue
+        except OSError:
+            continue
+        if not p.stem.lower().startswith(stem):
+            continue
+        zh = _is_zh_sub(p.name)
+        if scope == "zh" and not zh:
+            continue
+        out.append({"path": str(p), "name": p.name, "zh": zh})
+    return sorted(out, key=lambda x: x["name"])
+
+
+def _copy_subtitle(src: Path, dst_video: Path, zh: bool) -> Path:
+    """把字幕复制到整理后的视频旁，命名成 <视频名>.zh.srt 之类，播放器可自动加载。"""
+    tag = ".zh" if zh else ""
+    target = dst_video.with_name(dst_video.stem + tag + src.suffix)
+    n = 2
+    while target.exists():
+        target = dst_video.with_name(f"{dst_video.stem}{tag}-{n}{src.suffix}")
+        n += 1
+    shutil.copy2(src, target)
+    return target
 
 
 _ORGANIZE_MODES = ("move", "copy", "hardlink", "symlink")
@@ -167,6 +218,10 @@ def cmd_organize(args) -> int:
         movies = query_all(conn, "SELECT * FROM movies WHERE has_code = 1")
         plan = []
         for m in movies:
+            m["actresses"] = [r["name"] for r in query_all(
+                conn,
+                "SELECT a.name FROM movie_actress ma JOIN actresses a ON a.id = ma.actress_id "
+                "WHERE ma.movie_id = ? ORDER BY a.id", (m["id"],))]
             files = query_all(conn, "SELECT * FROM movie_files WHERE movie_id = ? AND missing = 0 "
                                     "AND COALESCE(kind,'local') <> 'online'", (m["id"],))
             for f in files:
@@ -175,13 +230,19 @@ def cmd_organize(args) -> int:
                     continue
                 if PurePosixPath(str(dst)) != PurePosixPath(f["path"]):
                     plan.append({"file_id": f["id"], "movie_id": m["id"],
-                                 "src": f["path"], "dst": str(dst)})
+                                 "src": f["path"], "dst": str(dst),
+                                 "subs": _sidecar_subtitles(Path(f["path"]), args.subtitle)})
     finally:
         conn.close()
+    sub_total = sum(len(item.get("subs") or []) for item in plan)
     verb = _ORGANIZE_VERBS[mode]
     print(f"整理方案：{len(plan)} 个文件将{verb}到 {args.root}/{args.template}")
+    if args.subtitle != "none":
+        print(f"字幕候选：{sub_total} 个（--subtitle {args.subtitle}；整理时复制到视频旁）")
     for item in plan[:50]:
         print(f"  {item['src']}\n    -> {item['dst']}")
+        for sub in item.get("subs") or []:
+            print(f"    + 字幕：{sub['name']}")
     if len(plan) > 50:
         print(f"  ... 其余 {len(plan) - 50} 项省略")
     db_note = "并更新库" if mode == "move" else "，库中路径仍指向原文件"
@@ -199,6 +260,11 @@ def cmd_organize(args) -> int:
                 actual = _place_file(mode, src, dst)
                 if actual == "copy" and mode != "copy":
                     fallback += 1
+                for sub in item.get("subs") or []:
+                    try:
+                        _copy_subtitle(Path(sub["path"]), dst, bool(sub.get("zh")))
+                    except Exception as e:
+                        print(f"字幕复制失败 {sub['path']}: {e}", file=sys.stderr)
                 if mode == "move":
                     conn.execute("UPDATE movie_files SET path = ? WHERE id = ?", (str(dst), item["file_id"]))
                     conn.execute("UPDATE movies SET folder = ? WHERE id = ?", (str(dst.parent), item["movie_id"]))
@@ -383,7 +449,10 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--out", default="av-museum.csv")
     po = sub.add_parser("organize", help="按模板整理文件（默认 dry-run）")
     po.add_argument("--root", required=True, help="整理目标根目录")
-    po.add_argument("--template", default="{studio}/{code} {title}", help="目录模板，支持 {studio}/{code}/{title}/{prefix}")
+    po.add_argument("--template", default="{studio}/{code} {title}", help="目录模板，支持 {studio}/{code}/{title}/{prefix}/{actress}/{actresses}；{actress} 只取第一位女优")
+    po.add_argument("--subtitle", choices=("none", "zh", "all"), default="none",
+                    help="同时复制外挂字幕：none=不复制（默认）/ zh=只复制中文字幕 / all=全部；"
+                         "dry-run 会先列出候选")
     po.add_argument("--mode", choices=_ORGANIZE_MODES, default="move",
                     help="放置方式：move=移动并更新库（默认）/ copy=复制 / hardlink=硬链接（同卷零拷贝）"
                          "/ symlink=软链接；建链失败（跨盘 / Windows 权限）自动降级为复制")

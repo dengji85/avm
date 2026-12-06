@@ -1,9 +1,9 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { state } from '../state.js'
 import {
   subTargets, subLibraryOptions, subTargetFromLibrary, subTargetsFromLibraryBulk,
-  subTargetUpdate, subTargetDelete,
+  subTargetCreate, subTargetUpdate, subTargetDelete,
   subFindings, subFindingActresses, subFindingCover,
   subRead, subMarkUnread, subSeen, subIgnore, subRestore, subSave, subBulk,
   subRules, subRuleCreate, subRuleUpdate, subRuleDelete, subRulesPreview,
@@ -31,6 +31,19 @@ const STATUSES = [
 ]
 // 高级规则：普通收藏者用不到，收进折叠区
 const ADVANCED_TYPES = ['exclude_code', 'code_regex', 'release_after', 'release_before', 'exclude_co_star']
+// 内容偏好：类型 / 厂牌 / 标签 / 标题词，和高级规则共用 subscription_rules，只是换了更友好的入口
+const INCLUDE_PREFS = [
+  { key: 'includeKeywords', type: 'include_keyword', label: 'prefs.includeKeywords', ph: 'prefs.includeKeywordsPh' },
+  { key: 'includeGenres', type: 'include_genre', label: 'prefs.contentGenres', ph: 'prefs.genresPh' },
+  { key: 'includeStudios', type: 'include_studio', label: 'prefs.contentStudios', ph: 'prefs.studiosPh' },
+  { key: 'includeTags', type: 'include_tag', label: 'prefs.contentTags', ph: 'prefs.tagsPh' },
+]
+const EXCLUDE_PREFS = [
+  { key: 'excludeGenres', type: 'exclude_genre', label: 'prefs.contentGenres', ph: 'prefs.genresPh' },
+  { key: 'excludeStudios', type: 'exclude_studio', label: 'prefs.contentStudios', ph: 'prefs.studiosPh' },
+  { key: 'excludeTags', type: 'exclude_tag', label: 'prefs.contentTags', ph: 'prefs.tagsPh' },
+]
+const contentInputs = reactive({})
 // 常用关键词预设：VR / 合集这类一眼就知道不要的
 const KW_PRESETS = ['VR', '合集', '総集編', 'BEST', '素人', '无修正']
 
@@ -147,6 +160,43 @@ const candidates = ref([])
 const candLoading = ref(false)
 let candTimer = null
 
+/* 手动添加订阅：厂牌 / 站点标签页由用户粘贴地址，关键词自动生成搜索页 */
+const mKind = ref('keyword')
+const mName = ref('')
+const mUrl = ref('')
+const mBusy = ref(false)
+const KIND_LABELS = {
+  actress: 'subscriptions.kinds.actress',
+  series: 'subscriptions.kinds.series',
+  studio: 'subscriptions.kinds.studio',
+  tag: 'subscriptions.kinds.tag',
+  keyword: 'subscriptions.kinds.keyword',
+}
+function kindLabel(kind) { return t(KIND_LABELS[kind] || KIND_LABELS.keyword) }
+async function createManualTarget() {
+  if (mBusy.value) return
+  const name = mName.value.trim()
+  if (!name) { toast(t('subscriptions.manual.nameRequired'), 'err'); return }
+  if (mKind.value !== 'keyword' && !mUrl.value.trim()) {
+    toast(t('subscriptions.manual.urlRequired'), 'err')
+    return
+  }
+  mBusy.value = true
+  try {
+    await subTargetCreate({
+      kind: mKind.value, name, page_url: mUrl.value.trim(),
+    })
+    toast(t('subscriptions.manual.added', { name }), 'ok')
+    mName.value = ''
+    mUrl.value = ''
+    await loadTargets()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    mBusy.value = false
+  }
+}
+
 /* 过滤偏好：把 rule_type / value 这类术语藏起来，只留收藏者能直接选的东西 */
 const rules = ref([])
 const advForm = ref({ rule_type: 'exclude_code', value: '' })
@@ -154,7 +204,11 @@ const preview = ref(null)
 const showAdv = ref(false)
 const kwInput = ref('')
 const actressInput = ref('')
-const prefs = ref({ watched: true, ignored: true, recent_days: '', keywords: [], actresses: [] })
+const prefs = ref({
+  watched: true, ignored: true, recent_days: '', keywords: [], actresses: [],
+  includeKeywords: [], includeGenres: [], includeStudios: [], includeTags: [],
+  excludeGenres: [], excludeStudios: [], excludeTags: [],
+})
 const savedAt = ref(0)
 let savedTimer = null
 let previewTimer = null
@@ -767,6 +821,13 @@ const prefActiveCount = computed(() => {
     + (Number(p.recent_days) > 0 ? 1 : 0)
     + ((p.keywords || []).length ? 1 : 0)
     + ((p.actresses || []).length ? 1 : 0)
+    + ((p.includeKeywords || []).length ? 1 : 0)
+    + ((p.includeGenres || []).length ? 1 : 0)
+    + ((p.includeStudios || []).length ? 1 : 0)
+    + ((p.includeTags || []).length ? 1 : 0)
+    + ((p.excludeGenres || []).length ? 1 : 0)
+    + ((p.excludeStudios || []).length ? 1 : 0)
+    + ((p.excludeTags || []).length ? 1 : 0)
     // 只算高级规则：watched / ignored / recent_days 等已由上面的开关单独计数
     + (advancedRules.value.length ? 1 : 0)
 })
@@ -797,12 +858,23 @@ function syncPrefs() {
   const days = ruleOf('recent_days')
   const kw = ruleOf('keyword')
   const ac = ruleOf('exclude_actress')
+  const val = (type) => {
+    const r = ruleOf(type)
+    return r ? splitValues(r.value) : []
+  }
   prefs.value = {
     watched: watched ? intVal(watched.value) > 0 : true,
     ignored: ignored ? intVal(ignored.value) > 0 : true,
     recent_days: days && intVal(days.value) > 0 ? String(intVal(days.value)) : '',
     keywords: kw ? splitValues(kw.value) : [],
     actresses: ac ? splitValues(ac.value) : [],
+    includeKeywords: val('include_keyword'),
+    includeGenres: val('include_genre'),
+    includeStudios: val('include_studio'),
+    includeTags: val('include_tag'),
+    excludeGenres: val('exclude_genre'),
+    excludeStudios: val('exclude_studio'),
+    excludeTags: val('exclude_tag'),
   }
 }
 
@@ -886,6 +958,15 @@ async function addTag(kind, type, raw) {
 async function removeTag(kind, type, v) {
   prefs.value[kind] = prefs.value[kind].filter(x => x !== v)
   await saveTags(kind, type)
+}
+
+async function addContentTag(field) {
+  const raw = contentInputs[field.key]
+  const v = String(raw || '').trim()
+  if (!v) return
+  contentInputs[field.key] = ''
+  if (prefs.value[field.key].includes(v)) return
+  await addTag(field.key, field.type, v)
 }
 
 async function togglePreset(p) {
@@ -1381,6 +1462,12 @@ onBeforeUnmount(() => {
                   {{ $t('subscriptions.kinds.actress') }}</button>
                 <button class="chip" :class="{ on: tgFilter === 'series' }" @click="tgFilter = 'series'">
                   {{ $t('subscriptions.kinds.series') }}</button>
+                <button class="chip" :class="{ on: tgFilter === 'studio' }" @click="tgFilter = 'studio'">
+                  {{ $t('subscriptions.kinds.studio') }}</button>
+                <button class="chip" :class="{ on: tgFilter === 'tag' }" @click="tgFilter = 'tag'">
+                  {{ $t('subscriptions.kinds.tag') }}</button>
+                <button class="chip" :class="{ on: tgFilter === 'keyword' }" @click="tgFilter = 'keyword'">
+                  {{ $t('subscriptions.kinds.keyword') }}</button>
                 <button class="chip" :class="{ on: tgFilter === 'off' }" @click="tgFilter = 'off'">
                   {{ $t('subscriptions.actions.disabled') }}</button>
               </div>
@@ -1397,7 +1484,7 @@ onBeforeUnmount(() => {
                 <div v-for="tg in shownTargets" :key="tg.id" class="tg-row" :class="{ off: !tg.enabled }">
                   <div class="tg-top">
                     <b class="tg-name ellipsis" :title="tg.name">{{ tg.name }}</b>
-                    <span class="tag">{{ tg.kind === 'series' ? $t('subscriptions.kinds.series') : $t('subscriptions.kinds.actress') }}</span>
+                    <span class="tag">{{ kindLabel(tg.kind) }}</span>
                     <span class="tag src" :title="tg.page_url">{{ tg.site || 'manual' }}<template v-if="tg.site_id"> · {{ tg.site_id }}</template></span>
                     <span class="tg-grow"></span>
                     <button class="btn tiny ghost" @click="scanOneTarget(tg)">{{ $t('subscriptions.actions.scan') }}</button>
@@ -1455,6 +1542,21 @@ onBeforeUnmount(() => {
               <b>{{ $t('subscriptions.picker.addTitle') }}</b>
               <span class="muted sm">{{ $t('subscriptions.hints.autoSourceShort') }}</span>
             </header>
+            <details class="manual-add">
+              <summary>{{ $t('subscriptions.manual.title') }}</summary>
+              <p class="hint">{{ $t('subscriptions.manual.hint') }}</p>
+              <div class="chip-list">
+                <button v-for="k in ['keyword', 'studio', 'tag']" :key="k" class="chip"
+                        :class="{ on: mKind === k }" @click="mKind = k">{{ kindLabel(k) }}</button>
+              </div>
+              <input v-model="mName" class="inp sm"
+                     :placeholder="mKind === 'keyword' ? $t('subscriptions.manual.keywordPh') : $t('subscriptions.manual.namePh')" />
+              <input v-model="mUrl" class="inp sm"
+                     :placeholder="mKind === 'keyword' ? $t('subscriptions.manual.keywordUrlPh') : $t('subscriptions.manual.urlPh')" />
+              <button class="btn tiny primary" :disabled="mBusy" @click="createManualTarget">
+                {{ $t('subscriptions.manual.add') }}
+              </button>
+            </details>
             <div class="ws-tools">
               <div class="chip-list">
                 <button class="chip" :class="{ on: candKind === 'actress' }"
@@ -1597,6 +1699,42 @@ onBeforeUnmount(() => {
               <input v-model="prefs.recent_days" class="inp sm num" type="number" min="0" step="1"
                      :placeholder="$t('subscriptions.prefs.recentDaysPh')" @change="saveRecentDays" />
               <span class="muted sm">{{ $t('subscriptions.prefs.recentDaysUnit') }}</span>
+            </div>
+          </div>
+
+          <div class="pref-block">
+            <div class="pref-main">
+              <b>{{ $t('subscriptions.prefs.includeTitle') }}</b>
+              <span class="muted sm">{{ $t('subscriptions.prefs.includeHint') }}</span>
+            </div>
+            <div v-for="f in INCLUDE_PREFS" :key="f.key" class="pref-sub">
+              <span class="pref-sub-label">{{ $t('subscriptions.' + f.label) }}</span>
+              <div class="tag-box">
+                <span v-for="v in prefs[f.key]" :key="v" class="tag chip-tag">
+                  {{ v }}<button class="tag-x" @click="removeTag(f.key, f.type, v)">×</button>
+                </span>
+                <input v-model="contentInputs[f.key]" class="tag-inp"
+                       :placeholder="$t('subscriptions.' + f.ph)"
+                       @keydown.enter.prevent="addContentTag(f)" />
+              </div>
+            </div>
+          </div>
+
+          <div class="pref-block">
+            <div class="pref-main">
+              <b>{{ $t('subscriptions.prefs.excludeTitle') }}</b>
+              <span class="muted sm">{{ $t('subscriptions.prefs.excludeHint') }}</span>
+            </div>
+            <div v-for="f in EXCLUDE_PREFS" :key="f.key" class="pref-sub">
+              <span class="pref-sub-label">{{ $t('subscriptions.' + f.label) }}</span>
+              <div class="tag-box">
+                <span v-for="v in prefs[f.key]" :key="v" class="tag chip-tag">
+                  {{ v }}<button class="tag-x" @click="removeTag(f.key, f.type, v)">×</button>
+                </span>
+                <input v-model="contentInputs[f.key]" class="tag-inp"
+                       :placeholder="$t('subscriptions.' + f.ph)"
+                       @keydown.enter.prevent="addContentTag(f)" />
+              </div>
             </div>
           </div>
 
@@ -1954,6 +2092,9 @@ onBeforeUnmount(() => {
 }
 .pref-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .pref-main b { font-size: var(--fs-sm); }
+.pref-sub { display: flex; align-items: flex-start; gap: 8px; }
+.pref-sub-label { flex: 0 0 48px; padding-top: 5px; font-size: var(--fs-xs); color: var(--c-text-3); }
+.pref-sub .tag-box { flex: 1; min-width: 0; }
 .pref-days { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .pref-days .num { width: 78px; text-align: center; }
 .tag-box {
@@ -2043,6 +2184,14 @@ onBeforeUnmount(() => {
 }
 .ws-tools.wrap { flex-wrap: wrap; border-bottom: 0; }
 .ws-tools .grow { flex: 1 1 auto; min-width: 120px; }
+/* 手动添加：厂牌 / 站点标签 / 关键词，折叠起来不抢候选列表的视线 */
+.manual-add { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--c-line); }
+.manual-add > summary {
+  cursor: pointer; font-size: var(--fs-sm); color: var(--c-text-2); list-style: none;
+}
+.manual-add > summary::-webkit-details-marker { display: none; }
+.manual-add .hint { margin: 6px 0; }
+.manual-add .inp { width: 100%; margin-bottom: 6px; }
 .ws-scroll { padding: var(--sp-2) var(--sp-3); overflow-y: auto; max-height: calc(100vh - 300px); }
 .ws-empty { padding: var(--sp-4) 0; text-align: center; color: var(--c-text-3); font-size: var(--fs-sm); }
 .ws-empty p { margin: 4px 0 0; }

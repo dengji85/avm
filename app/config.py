@@ -536,6 +536,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "backup": True,
         # 5 星评分写到哪个标签：userrating（默认）/ rating / both
         "rating_field": "userrating",
+        # NFO 标题口径：default（原样）/ without_code（去掉番号前缀）
+        # / code_only（只用番号）/ custom（自定义模板）
+        "title_mode": "default",
+        # custom 模板占位符：{code} {title} {actress} {actresses} {studio} {series} {date}
+        # {actress} 永远只取第一位女优（多女优时最常用）
+        "title_template": "{title}",
         # 路径映射（宿主机 ↔ 容器/网盘）：[{"from": "D:/AV", "to": "/media"}]
         "path_map": [],
         # 落盘后是否顺手让 Emby 刷新媒体库（需 emby.enabled）
@@ -838,6 +844,43 @@ def update_config(patch: Dict[str, Any]) -> Dict[str, Any]:
     with _LOCK:
         current = load_config()
         return save_config(_deep_merge(current, patch))
+
+
+def public_config(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    """返回可下发给前端的配置副本：剥离所有凭据字段，绝不返回明文。
+
+    与 ``GET /api/config`` 的约定一致：密钥要么不出现在这里，要么只通过
+    专用接口回传掩码 / 状态。AI agent 的 ``settings_search`` 也复用同一份
+    脱敏结果，避免两处规则漂移。
+    """
+    data = copy.deepcopy(cfg if cfg is not None else load_config(refresh=True))
+    privacy = data.get("privacy")
+    if isinstance(privacy, dict):
+        privacy.pop("pin_hash", None)
+    server = data.get("server")
+    if isinstance(server, dict):
+        for field in ("access_token", "totp_secret", "totp_recovery", "totp_last_step"):
+            server.pop(field, None)
+    emby_section = data.get("emby")
+    if isinstance(emby_section, dict):
+        emby_section.pop("api_key", None)
+    metatube = data.get("metatube")
+    if isinstance(metatube, dict):
+        metatube.pop("token", None)
+    ai_section = data.get("ai")
+    if isinstance(ai_section, dict):
+        ai_section.pop("api_key", None)
+        for m in (ai_section.get("models") or []):
+            if isinstance(m, dict):
+                m.pop("api_key", None)
+    subtitles = data.get("subtitles")
+    if isinstance(subtitles, dict):
+        subtitles.pop("opensubtitles_key", None)
+        subtitles.pop("assrt_token", None)
+        for s in (subtitles.get("custom_sources") or []):
+            if isinstance(s, dict):
+                s.pop("headers", None)
+    return data
 
 
 def current_access_token() -> str:

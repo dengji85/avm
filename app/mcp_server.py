@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
 from . import ai_library, store, vocab
@@ -147,6 +148,107 @@ def build():
             "rows": res.get("rows") or [],
             "items": [_card(m) for m in (res.get("items") or [])],
         }
+
+    # 可选：把助手的草稿工具暴露给外部 MCP 客户端。默认关闭，只在本机 stdio
+    # 模式且显式设置 AVM_MCP_ALLOW_DRAFTS=1 时启用；应用 / 撤销仍不在 MCP 里。
+    if os.environ.get("AVM_MCP_ALLOW_DRAFTS", "").strip().lower() in ("1", "true", "yes", "on"):
+        from . import agent_tools, config
+
+        ctx = {"cfg": config.load_config(refresh=True), "session_id": "mcp"}
+
+        @mcp.tool()
+        def settings_search(query: str, section: str = "", limit: int = 20) -> Dict[str, Any]:
+            """查找可被助手修改的设置项（不返回密钥）。"""
+            return agent_tools._tool_settings_search(
+                None, {"query": query, "section": section, "limit": limit}, ctx)
+
+        @mcp.tool()
+        def settings_read(paths: List[str]) -> Dict[str, Any]:
+            """读取白名单设置项的当前值。"""
+            return agent_tools._tool_settings_read(None, {"paths": paths}, ctx)
+
+        @mcp.tool()
+        def settings_plan(patch: Dict[str, Any], reason: str) -> Dict[str, Any]:
+            """生成设置修改草稿；不会立即应用。"""
+            return agent_tools._tool_settings_plan(
+                None, {"patch": patch, "reason": reason}, ctx)
+
+        @mcp.tool()
+        def tag_rules_list() -> Dict[str, Any]:
+            """列出文件名标签规则与当前正则。"""
+            return agent_tools._tool_tag_rules_list(None, {}, ctx)
+
+        @mcp.tool()
+        def regex_test(patterns: List[str], cases: Optional[List[Dict[str, Any]]] = None,
+                       samples: Optional[List[str]] = None, flags: str = "i") -> Dict[str, Any]:
+            """用文件名样例测试 1–3 个候选正则。"""
+            return agent_tools._tool_regex_test(
+                None, {"patterns": patterns, "cases": cases or [],
+                       "samples": samples or [], "flags": flags}, ctx)
+
+        @mcp.tool()
+        def tag_rules_plan(rule_id: str, patch: Dict[str, Any], reason: str,
+                           cases: Optional[List[Dict[str, Any]]] = None,
+                           samples: Optional[List[str]] = None) -> Dict[str, Any]:
+            """生成文件名标签规则草稿；不会立即保存。"""
+            return agent_tools._tool_tag_rules_plan(
+                None, {"rule_id": rule_id, "patch": patch, "reason": reason,
+                       "cases": cases or [], "samples": samples or []}, ctx)
+
+        @mcp.tool()
+        def subscription_rules_list(target_id: int = 0) -> Dict[str, Any]:
+            """列出现有订阅规则。"""
+            with db() as conn:
+                return agent_tools._tool_subscription_rules_list(
+                    conn, {"target_id": target_id or None}, ctx)
+
+        @mcp.tool()
+        def subscription_rule_plan(rule: Dict[str, Any], reason: str,
+                                   rule_id: int = 0) -> Dict[str, Any]:
+            """生成订阅规则草稿；不会立即保存。"""
+            return agent_tools._tool_subscription_rule_plan(
+                None, {"rule": rule, "reason": reason, "rule_id": rule_id or None}, ctx)
+
+        @mcp.tool()
+        def ai_job_plan(kind: str, scope: str, reason: str,
+                        filters: Optional[Dict[str, Any]] = None, limit: int = 200,
+                        target: str = "zh-Hans", ids: Optional[List[int]] = None,
+                        budget: int = 0) -> Dict[str, Any]:
+            """生成 AI 批量任务草稿；不会立即提交。"""
+            return agent_tools._tool_ai_job_plan(
+                None, {"kind": kind, "scope": scope, "reason": reason,
+                       "filters": filters or {}, "limit": limit, "target": target,
+                       "ids": ids or [], "budget": budget}, ctx)
+
+        @mcp.tool()
+        def ai_actions_list(status: str = "", limit: int = 20) -> Dict[str, Any]:
+            """查看助手最近的变更记录（只读）。"""
+            return agent_tools._tool_ai_actions_list(
+                None, {"status": status, "limit": limit}, ctx)
+
+        @mcp.tool()
+        def scrape_plan(scope: str, reason: str) -> Dict[str, Any]:
+            """生成批量刮削 / 补封面草稿；不会立即启动任务。"""
+            return agent_tools._tool_scrape_plan(
+                None, {"scope": scope, "reason": reason}, ctx)
+
+        @mcp.tool()
+        def poster_plan(scope: str, reason: str) -> Dict[str, Any]:
+            """生成批量竖版海报草稿；不会立即启动任务。"""
+            return agent_tools._tool_poster_plan(
+                None, {"scope": scope, "reason": reason}, ctx)
+
+        @mcp.tool()
+        def nfo_plan(scope: str, reason: str) -> Dict[str, Any]:
+            """生成批量 NFO 导出草稿；不会立即写盘。"""
+            return agent_tools._tool_nfo_plan(
+                None, {"scope": scope, "reason": reason}, ctx)
+
+        @mcp.tool()
+        def tag_rebuild_plan(reason: str) -> Dict[str, Any]:
+            """生成整库文件名标签重算草稿；不会立即写库。"""
+            return agent_tools._tool_tag_rebuild_plan(
+                None, {"reason": reason}, ctx)
 
     return mcp
 

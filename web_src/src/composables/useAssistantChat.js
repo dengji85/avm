@@ -1,7 +1,11 @@
 import { computed, ref, reactive } from 'vue'
-import { aiAgentStream, aiLibraryQa, aiLibraryRun, putConfig } from '../api.js'
+import {
+  aiAgentStream, aiActionApply, aiActionCancel, aiActionGet, aiActionList, aiActionUndo,
+  aiLibraryQa, aiLibraryRun, getMovie, putConfig,
+} from '../api.js'
 import { confirmDialog, recommendReason } from '../utils.js'
 import { t } from '../i18n/index.js'
+import { state } from '../state.js'
 
 /**
  * 助手会话：一句话 → 一个技能 → 一张结果卡。
@@ -45,7 +49,18 @@ const LIB_RULES = [
 ]
 
 /** 「找一下…」：明确在找片，按本地条件筛（不花 token，没配模型也能用） */
-const FIND_RE = /找一下|找找|帮我找|给我找|找点|搜一下|搜搜|来点|有没有.*(片|的)|有什么.*(片|的)/
+const FIND_RE = /找一下|找找|帮我找|给我找|找点|搜一下|搜搜|来点|来几部|挑几部|筛一下|有没有.*(片|的)|有什么.*(片|的)|有哪些|想看/
+
+/**
+ * 管理类诉求：设置、正则、订阅规则、批量任务。
+ * 这些必须交给 agent（它可以查白名单、测正则、生成草稿），不能被「标签 / 字幕」
+ * 这类影片级技能截走——尤其是开着详情页的时候。
+ */
+const MANAGE_RE = /设置|配置|正则|规则|置信度|最低置信|扫描间隔|cron|订阅|排除|include|exclude|预算|并发|文件名标签|标签规则|批量任务|AI 批次|字符预算|任务进度|在跑|诊断|多版本|版本对比|刮削失败|没封面|缺封面|改了什么|变更记录|上次的草稿/i
+
+/** 批量 / 整库动作：这类即使命中「健康」关键词，也不能用本地健康卡糊弄 */
+const BATCH_RE = /所有|全部|批量|整库|这些片|每部|逐部|没简介的片|没封面的片/
+const ACTION_RE = /生成|翻译|改写|重写|打标签|重算|重试|修复|处理|提交|执行|跑一遍|导出/
 
 /** 结构性条件 → 检索 flag。命中后要把这些词从「题材词」里剔掉，否则会被当成 LIKE 关键词 */
 const FIND_FLAGS = [
@@ -65,6 +80,153 @@ export function useAssistantChat({ ai, movie }) {
   const focusRequest = ref(0)
   let seq = 0
 
+  /* ---------------- 找片偏好：本地记住「以后默认带上中文字幕 / 4K / 未看」 ---------------- */
+  const PREF_KEY = 'avm.asst.prefs'
+  const CLOUD_ACK_KEY = 'avm.asst.cloudAck'
+  const PREF_FLAGS = ['subtitle', 'hd4k', 'unwatched']
+  function cloudAck() {
+    try { return localStorage.getItem(CLOUD_ACK_KEY) === '1' } catch (e) { return false }
+  }
+  function readPrefs() {
+    try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {} } catch (e) { return {} }
+  }
+  const prefs = reactive(readPrefs())
+  const hasPrefs = computed(() => PREF_FLAGS.some((k) => !!prefs[k]))
+  const prefText = computed(() => {
+    const names = []
+    if (prefs.subtitle) names.push(t('ai.chat.prefSubtitle'))
+    if (prefs.hd4k) names.push(t('ai.chat.prefHd4k'))
+    if (prefs.unwatched) names.push(t('ai.chat.prefUnwatched'))
+    return names.join(' / ')
+  })
+  function savePrefs() {
+    try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)) } catch (e) { /* 隐私模式写不了，忽略 */ }
+  }
+  function clearPrefs() {
+    for (const k of PREF_FLAGS) delete prefs[k]
+    savePrefs()
+    pushBot(t('ai.chat.prefCleared'), [])
+  }
+  /** 识别「以后找片默认带上中文字幕」这类偏好，命中就记下来，不再当成一次检索 */
+  function rememberPrefs(text) {
+    const s = String(text || '')
+    if (/清除偏好|别记|不要记住|忘掉偏好|取消偏好|clear preference|forget preference|リセット|忘れて/i.test(s)) {
+      if (!hasPrefs.value) return false
+      clearPrefs()
+      return true
+    }
+    if (!/(以后|默认|记住|记得|from now on|by default|remember|今後|これから|デフォルト)/i.test(s)
+        || /别|不要|不想|不看|don't|do not/i.test(s)) return false
+    const next = {}
+    if (/中文字幕|中字|字幕|subtitle/i.test(s)) next.subtitle = true
+    if (/4k|高清|uhd/i.test(s)) next.hd4k = true
+    if (/没看过|未看|没看|unwatched|not watched/i.test(s)) next.unwatched = true
+    if (!Object.keys(next).length) return false
+    Object.assign(prefs, next)
+    savePrefs()
+    pushBot(t('ai.chat.prefSaved', { what: prefText.value }), [])
+    return true
+  }
+
+  /* ---------------- 主动摘要：打开面板时先给一眼库况 ---------------- */
+  const digest = reactive({ loading: false, ready: false, total: 0, noCover: 0, noPlot: 0 })
+  async function loadDigest() {
+    if (digest.loading || digest.ready) return
+    digest.loading = true
+    try {
+      const res = await aiLibraryRun({ kind: 'health', params: {} })
+      const rows = res.rows || []
+      const num = (key) => {
+        const row = rows.find((x) => x && x.key === key)
+        const n = Number(String((row && row.value) || '').replace(/[^\d.-]/g, ''))
+        return Number.isFinite(n) ? n : 0
+      }
+      digest.total = num('total_movies')
+      digest.noCover = num('no_cover')
+      digest.noPlot = num('no_plot')
+      digest.ready = true
+    } catch (e) {
+      /* 摘要只是锦上添花，失败不打扰 */
+    } finally {
+      digest.loading = false
+    }
+  }
+  function digestAction(kind) {
+    if (busy.value) return
+    if (kind === 'nocover') {
+      pushUser(t('ai.chat.digestNocover'))
+      return runPreset({ kind: 'search', params: { flags: ['nocover'], sort: 'added_desc', page_size: 8 } })
+    }
+    pushUser(t('ai.chat.digestHealth'))
+    return runPreset({ kind: 'health', params: {} })
+  }
+  /** 库况里的「批量补封面」：直接走管理请求，生成刮削草稿再让用户确认 */
+  function digestScrape() {
+    if (busy.value) return
+    const ask = t('ai.chat.digestScrapeAsk')
+    pushUser(ask)
+    return runManage(ask)
+  }
+
+  /* ---------------- 多轮：第 N 部 / 同女优 / 同系列 / 再来一批 ---------------- */
+  function ordinalIndex(text) {
+    const map = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+    const s = String(text || '')
+    let m = /第\s*(\d{1,2})\s*(?:部|个|条|片|项)/.exec(s)
+    if (m) return Number(m[1])
+    m = /第\s*([一二两三四五六七八九十])\s*(?:部|个|条|片|项)/.exec(s)
+    if (m) return map[m[1]]
+    if (/最后(?:一)?(?:部|个|片)/.test(s)) return -1
+    return 0
+  }
+  function followKind(text) {
+    const s = String(text || '')
+    if (/同女优|她还有|这个女优|这名女优|这个演员/.test(s)) return 'actress'
+    if (/同系列|这个系列还有/.test(s)) return 'series'
+    if (/同片商|同厂牌|这个片商/.test(s)) return 'studio'
+    return ''
+  }
+  /** 基于上一次结果继续查；fromCard=false 表示 send 已经推过用户气泡 */
+  async function followUp(kind, { fromCard = true } = {}) {
+    if (busy.value) return
+    const first = (library.items || [])[0]
+    if (!first) {
+      pushBot(t('ai.chat.noResultCtx'), [])
+      return
+    }
+    let params = null
+    let label = ''
+    if (kind === 'actress') {
+      const a = Array.isArray(first.actresses)
+        ? first.actresses[0]
+        : String(first.actresses || '').split(/[,，]/)[0].trim()
+      if (!a) {
+        pushBot(t('ai.chat.noActress'), [])
+        return
+      }
+      params = { actress: a, sort: 'added_desc', page_size: 8 }
+      label = `${t('ai.chat.moreActress')} · ${a}`
+    } else {
+      let d = null
+      try { d = await getMovie(first.id) } catch (e) { /* 详情取不到时按缺少处理 */ }
+      const val = d && (kind === 'series' ? d.series : d.studio)
+      if (!val) {
+        pushBot(t(kind === 'series' ? 'ai.chat.noSeries' : 'ai.chat.noStudio'), [])
+        return
+      }
+      params = { [kind]: val, sort: 'added_desc', page_size: 8 }
+      label = `${t(kind === 'series' ? 'ai.chat.moreSeries' : 'ai.chat.moreStudio')} · ${val}`
+    }
+    if (fromCard) pushUser(label)
+    return runPreset({ kind: 'search', params })
+  }
+  function moreResults({ fromCard = true } = {}) {
+    if (busy.value || library.kind !== 'search' || !library.params) return
+    if (fromCard) pushUser(t('ai.chat.moreResults'))
+    const page = Number(library.params.page || 1) + 1
+    return runPreset({ kind: 'search', params: { ...library.params, page } })
+  }
+
   /** 问库结果：只有一张卡在用，所以不挂在消息上，避免每张卡各存一份 */
   const library = reactive({
     loading: false, error: '', note: '', items: [], rows: [], answer: '',
@@ -72,6 +234,10 @@ export function useAssistantChat({ ai, movie }) {
     kind: '', params: {}, question: '', warning: '',
     // agent 的执行步骤 / 是否正在流式输出：步骤实时上屏靠这两个字段
     steps: [], streaming: false,
+    // agent 工具返回的深链（维护中心 / AI 中心 / 影片详情）
+    links: [],
+    // 最新一条待确认变更（设置 / 标签规则 / 订阅规则 / 批量任务）；只展示一张
+    action: null,
   })
 
   const hasMovie = computed(() => !!(movie.value && movie.value.id))
@@ -88,35 +254,20 @@ export function useAssistantChat({ ai, movie }) {
     return t(keys[current.value] || 'ai.chat.thinking')
   })
 
-  /** 输入框上方的快捷问题：随上下文换，点一下直接跑（不猜意图、不花 token） */
+  /** 输入框上方的快捷问题：只留 3 个最常见的，其余交给大白话输入 */
   const quickChips = computed(() => {
     if (!hasMovie.value) {
-      const find = (label, flags, sort = 'added_desc') => ({
-        label, kind: 'library', preset: { kind: 'search', params: { flags, sort, page_size: 8 } },
-      })
       return [
         { label: t('ai.libTonight'), kind: 'library', preset: { kind: 'recommend', params: { limit: 8 } } },
-        { label: t('ai.chat.chipWatchN'), kind: 'library', preset: { kind: 'watch_stats', params: {} } },
-        { label: t('ai.libP_taste'), kind: 'library', preset: { kind: 'taste', params: {} } },
-        { label: t('ai.chat.chipTasteY'), kind: 'library', preset: { kind: 'taste', params: { year: new Date().getFullYear() } } },
         { label: t('ai.libRecent'), kind: 'library', preset: { kind: 'recent', params: { limit: 8 } } },
         { label: t('ai.libP_health'), kind: 'library', preset: { kind: 'health', params: {} } },
-        find(t('ai.libP_topUnwatched'), ['unwatched'], 'rating_desc'),
-        find(t('ai.chat.chipCnSub'), ['subtitle']),
-        find(t('ai.chat.chipHd4k'), ['hd4k']),
-        find(t('ai.libP_nocover'), ['nocover']),
       ]
     }
-    const out = [
-      { label: t('ai.chat.chipInfo'), kind: 'info' },
-      { label: t('ai.chat.chipWeb'), kind: 'web', ask: t('ai.chat.chipWebQ') },
+    return [
       { label: t('ai.chat.chipPlot'), kind: 'plot' },
       { label: t('ai.chat.chipSimilar'), kind: 'similar' },
       { label: t('ai.chat.chipTags'), kind: 'tags' },
-      { label: t('ai.chat.chipSubs'), kind: 'subs' },
     ]
-    if (ai.hasSubtitles) out.push({ label: t('ai.askQuick1'), kind: 'ask', ask: t('ai.askQuick1') })
-    return out
   })
 
   /* ---------------- 消息流 ---------------- */
@@ -127,9 +278,13 @@ export function useAssistantChat({ ai, movie }) {
 
   /** 追加一条助手消息；同类结果卡只留最新一张，旧卡换成一句「已收起」 */
   function pushBot(say, cards = []) {
+    const replacingAction = cards.includes('action')
     for (const m of messages.value) {
       if (m.role !== 'bot' || !m.cards || !m.cards.length) continue
-      const keep = m.cards.filter((c) => !cards.includes(c))
+      // 待确认变更卡不会因为新一轮库查询被顶掉；只有新草稿到来时才替换它
+      const keep = m.cards.filter(
+        (c) => !cards.includes(c) || (c === 'action' && !replacingAction),
+      )
       if (keep.length !== m.cards.length) {
         m.cards = keep
         m.archived = true
@@ -154,6 +309,8 @@ export function useAssistantChat({ ai, movie }) {
         m.archived = true
       }
     }
+    library.action = null
+    library.links = []
   }
 
   function reset() {
@@ -161,6 +318,7 @@ export function useAssistantChat({ ai, movie }) {
     input.value = ''
     busy.value = false
     current.value = ''
+    library.action = null
     resetLibrary()
   }
 
@@ -208,19 +366,76 @@ export function useAssistantChat({ ai, movie }) {
   const THIS_RE = /这部|这片|这个片|这个影片|本片|该片|这一部|当前片|当前这部/
   const CONTENT_Q_RE = /讲什么|讲的是|什么剧情|什么故事|什么内容|剧情|简介|结局|好不好看|值得看|怎么样|如何|什么意思|字幕|女优|评分|多少分钟|多久/
 
-  /** 统一入口：用户按回车 */
-  function send(raw) {
+  /** 管理类诉求：需要模型才能查设置 / 生成草稿；没模型时明确说明，别拿去当检索词 */
+  async function runManage(text) {
+    if (!(await ensureReady())) {
+      pushBot(t('ai.chat.sayNotReady'), ['setup'])
+      return
+    }
+    // 云端模型：首次处理设置 / 规则前明确提示一次，避免用户不知道内容会外发
+    if (ai.kind === 'cloud' && !cloudAck()) {
+      const ok = await confirmDialog(
+        t('ai.chat.cloudTitle'), t('ai.chat.cloudNotice'), { danger: false })
+      if (!ok) {
+        pushBot(t('ai.chat.cloudCancelled'), [])
+        return
+      }
+      try { localStorage.setItem(CLOUD_ACK_KEY, '1') } catch (e) { /* 隐私模式写不了 */ }
+    }
+    return runQa(text, { manage: true })
+  }
+
+  /** 统一入口：用户按回车。顺序按「先本地能答、再交模型」排，避免大白话被固定规则截歪。 */
+  async function send(raw) {
     const text = String(raw == null ? input.value : raw).trim()
     if (!text || busy.value) return
     input.value = ''
     pushUser(text)
+
+    // 0. 本地记忆与多轮：偏好、第 N 部、同女优 / 系列 / 片商、再来一批
+    if (rememberPrefs(text)) return
+    const nth = ordinalIndex(text)
+    if (nth) {
+      const items = library.items || []
+      if (!items.length) {
+        pushBot(t('ai.chat.noResultCtx'), [])
+        return
+      }
+      const i = nth < 0 ? items.length - 1 : nth - 1
+      const hit = items[i]
+      if (!hit) {
+        pushBot(t('ai.chat.badOrdinal', { n: items.length }), [])
+        return
+      }
+      pushBot(t('ai.chat.openNth', { n: i + 1, name: hit.code || hit.title || '' }), [])
+      state.currentId = hit.id
+      return
+    }
+    const follow = followKind(text)
+    if (follow && library.items.length) return followUp(follow, { fromCard: false })
+    if (/再来|换一批|还有吗|还有别的|再多|更多/.test(text)
+        && library.kind === 'search' && library.params) {
+      return moreResults({ fromCard: false })
+    }
+
+    // 「补封面 / 刮一遍」即使没写「所有 / 批量」，也是整库动作，不能被本地健康卡截走
+    const scrapeAsk = /补封面|补一下封面|刮削|刮一遍|刮一下|重新刮|重抓|抓取|补元数据/.test(text)
+    const batch = (BATCH_RE.test(text) && ACTION_RE.test(text)) || scrapeAsk
+    const manage = MANAGE_RE.test(text) || batch
     const libKind = libIntent(text)
     const libOk = isLibraryQuestion(text)
-    // 统计类问题先走本机：问「多少部没简介」却回一堆影片，是最容易被骂的一种答非所问
-    if (libKind && libKind !== 'recommend' && libOk) return runPreset(presetOf(libKind))
-    // 找片：「50岁以上」「丝袜」这类条件本地就能解析，不必先烧一次模型
+
+    // 本机能答的统计 / 健康问题先答：不需要模型，也不会把「没封面」当成找片关键词。
+    // 只有「所有 / 批量 + 生成 / 翻译」这类整库动作才让给 agent。
+    if (libKind && libKind !== 'recommend' && libOk && !batch) {
+      return runPreset(presetOf(libKind))
+    }
+    // 管理类诉求交给 agent：查设置、测正则、生成待确认草稿
+    if (manage) return runManage(text)
+    // 找片：「50岁以上」「有没有中文字幕的」这类本地条件优先，解析不出再交给模型
     if (FIND_RE.test(text) && libOk) return runFind(text)
     if (libKind === 'recommend' && libOk) return runPreset(presetOf(libKind))
+
     if (!hasMovie.value) {
       // 没开影片却问「这部讲什么」：指代落空，直接说清楚，绝不拿去当检索词
       if (THIS_RE.test(text) && CONTENT_Q_RE.test(text)) {
@@ -231,6 +446,12 @@ export function useAssistantChat({ ai, movie }) {
       if (libOk && text.length <= 10 && !/[?？]/.test(text)) return runFind(text)
       return runQa(text)
     }
+
+    // 开着影片时：明确在说这一部才走影片技能；其余大白话交给 agent 理解
+    if (THIS_RE.test(text) || RULES.some((r) => r.re.test(text))) {
+      return runSkill(resolve(text), { askText: text })
+    }
+    if (await ensureReady()) return runQa(text)
     return runSkill(resolve(text), { askText: text })
   }
 
@@ -305,7 +526,7 @@ export function useAssistantChat({ ai, movie }) {
       applyLibrary(res || { items: [], rows: [], steps: [], answer: '', note: '' },
         { kind: '', params: {}, question: text })
     } catch (e) {
-      library.error = e.message || t('ai.failed')
+      if (!isAbort(e)) library.error = e.message || t('ai.failed')
     } finally {
       busy.value = false
       current.value = ''
@@ -389,7 +610,7 @@ export function useAssistantChat({ ai, movie }) {
       loading: false, error: '', note: '', items: [], rows: [], answer: '',
       privacy: 'off', polishError: '', polishing: false, done: false,
       kind: '', params: {}, question: '', plan: null, repaired: false,
-      steps: [], warning: '', streaming: false,
+      steps: [], warning: '', streaming: false, links: [],
     })
   }
 
@@ -411,7 +632,13 @@ export function useAssistantChat({ ai, movie }) {
     library.repaired = !!res.repaired
     // agent 的执行过程：调了哪些工具、各拿到什么；折叠展示，默认不打扰
     library.steps = res.steps || []
+    library.links = res.links || []
     library.warning = res.warning || ''
+    // 非流式返回时 action 会在 steps 里；流式已经单独推过，避免重复
+    const acted = (res.steps || []).find((s) => s && s.action)
+    if (acted && !library.action) {
+      library.action = { ...acted.action, status: acted.action.status || 'pending', busy: false, error: '' }
+    }
     library.done = true
   }
 
@@ -426,7 +653,7 @@ export function useAssistantChat({ ai, movie }) {
       const res = await aiLibraryRun({ kind: p.kind || 'search', params: p.params || {} })
       applyLibrary(res, { kind: p.kind, params: p.params, question: '' })
     } catch (e) {
-      library.error = e.message || t('ai.failed')
+      if (!isAbort(e)) library.error = e.message || t('ai.failed')
     } finally {
       busy.value = false
       current.value = ''
@@ -444,7 +671,7 @@ export function useAssistantChat({ ai, movie }) {
     return out.slice(-8)
   }
 
-  async function runQa(text) {
+  async function runQa(text, { manage = false } = {}) {
     if (busy.value) return
     resetLibrary()
     busy.value = true
@@ -453,13 +680,13 @@ export function useAssistantChat({ ai, movie }) {
     pushBot(t('ai.chat.sayLibrary'), ['library'])
     const fallback = { page_size: 8, q: [text] }
     try {
-      // 有模型走 agent（多步），没有就退到关键词检索，不让用户看到报错
+      // 管理类请求只能走 agent：退回关键词检索会把「改设置」当成找片，答非所问
       const res = ai.ready
-        ? await runModelQuery(text, fallback)
+        ? (manage ? await streamAgent(text) : await runModelQuery(text, fallback))
         : await aiLibraryRun({ kind: 'search', params: fallback })
       applyLibrary(res, { kind: '', params: {}, question: text })
     } catch (e) {
-      library.error = e.message || t('ai.failed')
+      if (!isAbort(e)) library.error = e.message || t('ai.failed')
     } finally {
       busy.value = false
       current.value = ''
@@ -524,6 +751,10 @@ export function useAssistantChat({ ai, movie }) {
         rest = rest.replace(new RegExp(f.re.source, f.re.flags.includes('i') ? 'gi' : 'g'), ' ')
       }
     }
+    // 记住的找片偏好作为默认条件；用户这句话里显式说的条件仍会叠加
+    for (const key of PREF_FLAGS) {
+      if (prefs[key] && !flags.includes(key)) flags.push(key)
+    }
     if (flags.length) params.flags = flags
 
     const terms = rest
@@ -542,6 +773,13 @@ export function useAssistantChat({ ai, movie }) {
    *
    * agent 返回 0 条时不直接认命：本地条件往往更"死"但更准，能补一次。
    */
+  /** 当前 agent 请求的取消句柄：用户点「停止」时中断流，避免输入框被卡住的请求锁死 */
+  const agentAbort = ref(null)
+  const canStop = computed(() => !!agentAbort.value)
+  function isAbort(e) {
+    return !!(e && (e.name === 'AbortError' || e.code === 20))
+  }
+
   /**
    * 流式跑 agent：每完成一次工具调用就把步骤推上屏，结论逐字出现。
    * 返回 done 载荷，供 applyLibrary 收尾；期间 library.steps / library.answer 已经实时更新。
@@ -554,20 +792,47 @@ export function useAssistantChat({ ai, movie }) {
     const m = movie.value
     const ctx = (m && (m.code || m.title)) ? { code: m.code || '', title: m.title || '' } : null
     const history = chatHistory()
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    agentAbort.value = ctrl
     try {
       return await aiAgentStream(text, (ev) => {
         if (ev.type === 'step' && ev.step) {
           library.steps = library.steps.concat([ev.step])
+          if (ev.step.action) {
+            library.action = {
+              ...ev.step.action,
+              status: ev.step.action.status || 'pending',
+              busy: false,
+              error: '',
+            }
+            pushBot('', ['action'])
+          }
         } else if (ev.type === 'delta') {
           library.streaming = true
           library.answer += ev.text || ''
         } else if (ev.type === 'answer') {
           library.answer = ev.text || ''
         }
-      }, ctx, history)
+      }, ctx, history, ctrl ? ctrl.signal : null)
     } finally {
+      // 旧请求的 finally 不能清掉新请求的控制器（停止后立刻重发时会发生）
+      if (agentAbort.value === ctrl) agentAbort.value = null
       library.streaming = false
     }
+  }
+
+  /** 停止当前请求：中断 agent 流并立即复位 busy，让用户马上能重新输入 */
+  function stop() {
+    if (!busy.value && !library.loading) return
+    if (agentAbort.value) {
+      try { agentAbort.value.abort() } catch (e) { /* 已经结束 */ }
+      agentAbort.value = null
+    }
+    busy.value = false
+    current.value = ''
+    library.loading = false
+    library.streaming = false
+    pushBot(t('ai.chat.stopped'), [])
   }
 
   async function runModelQuery(text, localParams) {
@@ -581,6 +846,7 @@ export function useAssistantChat({ ai, movie }) {
         const local = await aiLibraryRun({ kind: 'search', params: localParams })
         return (local.items || []).length ? local : res
       } catch (e) {
+        if (isAbort(e)) throw e
         err = (e && e.message) || String(e)
       }
       try {
@@ -614,9 +880,12 @@ export function useAssistantChat({ ai, movie }) {
       pushBot(t('ai.chat.localHint'), [])
       return
     }
-    // 有模型就一律先交给模型（它会看到库字典、可以多步）；本地条件只作为兜底。
-    // 之前用「短句走本地」省 token，结果是短句反而最容易解析歪——本末倒置。
-    const useModel = ai.ready
+    // 结构性条件（字幕 / 4K / 年龄 / 没封面）本地结果更可控，不必先烧一次模型；
+    // 只有带自由题材词的句子才交给模型做跨语言匹配。
+    const localConfident = canLocal
+      && !(local.like && local.like.length)
+      && !(local.q && local.q.length)
+    const useModel = ai.ready && !localConfident
     resetLibrary()
     busy.value = true
     current.value = 'library'
@@ -626,13 +895,94 @@ export function useAssistantChat({ ai, movie }) {
       const res = useModel
         ? await runModelQuery(text, local)
         : await aiLibraryRun({ kind: 'search', params: local })
-      applyLibrary(res, { kind: '', params: {}, question: text })
+      // 本地条件检索要记住参数，下一句「再来一批」才能翻页
+      applyLibrary(res, useModel
+        ? { kind: '', params: {}, question: text }
+        : { kind: 'search', params: { ...local }, question: text })
     } catch (e) {
-      library.error = e.message || t('ai.failed')
+      if (!isAbort(e)) library.error = e.message || t('ai.failed')
     } finally {
       busy.value = false
       current.value = ''
       library.loading = false
+    }
+  }
+
+  /** 工具返回的深链：维护中心 / AI 中心 / 影片详情 */
+  function openLink(link) {
+    if (!link || typeof link !== 'object') return
+    if (link.view === 'maintenance') {
+      state.view = 'maintenance'
+      state.maintTab = link.tab || 'overview'
+    } else if (link.view === 'ai') {
+      state.view = 'ai'
+      state.aiSection = link.section || ''
+    } else if (link.view === 'settings') {
+      state.view = 'settings'
+      state.settingsTab = link.tab || ''
+    } else if (link.view === 'detail' && link.movie_id) {
+      state.currentId = Number(link.movie_id) || null
+    }
+  }
+
+  /* ---------------- 待确认变更 ---------------- */
+
+  /** 打开面板 / 刷新后恢复最近一条未处理草稿；只在新会话里恢复，避免打断当前对话 */
+  async function restoreAction() {
+    if (library.action || messages.value.length) return
+    try {
+      const r = await aiActionList({ status: 'pending', limit: 1 })
+      const item = ((r && r.items) || [])[0]
+      if (!item) return
+      const d = await aiActionGet(item.id)
+      if (messages.value.length) return
+      const action = (d && d.item) || item
+      library.action = { ...action, status: 'pending', busy: false, error: '' }
+      pushBot('', ['action'])
+    } catch (e) {
+      /* 恢复失败不打扰；用户仍可重新描述需求 */
+    }
+  }
+
+  async function applyAction(paths = null) {
+    const a = library.action
+    if (!a || a.busy || busy.value) return
+    a.busy = true
+    a.error = ''
+    try {
+      const r = await aiActionApply(a.change_id, a.nonce, paths)
+      Object.assign(a, r.action || {}, { busy: false, error: '' })
+    } catch (e) {
+      a.error = e.message || String(e)
+      a.busy = false
+    }
+  }
+
+  async function undoAction() {
+    const a = library.action
+    if (!a || a.busy || busy.value) return
+    a.busy = true
+    a.error = ''
+    try {
+      const r = await aiActionUndo(a.change_id)
+      Object.assign(a, r.action || {}, { busy: false, error: '' })
+    } catch (e) {
+      a.error = e.message || String(e)
+      a.busy = false
+    }
+  }
+
+  async function cancelAction() {
+    const a = library.action
+    if (!a || a.busy || busy.value) return
+    a.busy = true
+    a.error = ''
+    try {
+      const r = await aiActionCancel(a.change_id)
+      Object.assign(a, r.action || {}, { busy: false, error: '' })
+    } catch (e) {
+      a.error = e.message || String(e)
+      a.busy = false
     }
   }
 
@@ -665,7 +1015,10 @@ export function useAssistantChat({ ai, movie }) {
   }
 
   return {
-    messages, input, busy, busyText, quickChips, library, focusRequest, hasMovie,
-    send, runChip, runMore, start, reset, invalidate, focus, enablePolish, clearMessages,
+    messages, input, busy, busyText, quickChips, library, focusRequest, hasMovie, canStop,
+    send, runChip, runMore, start, stop, reset, invalidate, focus, enablePolish, clearMessages,
+    applyAction, undoAction, cancelAction, restoreAction, openLink,
+    digest, loadDigest, digestAction, digestScrape, hasPrefs, prefText, clearPrefs,
+    followUp, moreResults,
   }
 }

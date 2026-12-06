@@ -29,13 +29,13 @@ from fastapi.responses import (FileResponse, PlainTextResponse, RedirectResponse
                                StreamingResponse)
 
 from . import ai as ai_mod
-from . import (ai_core, ai_extra, ai_jobs, asr, dedupe, dlna, emby as emby_mod, images,
-               nfo_writer, plugins, providers,
+from . import (ai_core, ai_extra, ai_job_scope, ai_jobs, asr, dedupe, dlna,
+               emby as emby_mod, images, nfo_writer, plugins, providers,
                scanner, scraper, scrape_diag, store, subprobe, subqc, subtext,
                subtitles, translate, vtt)
 from .config import (COVER_DIR, DATA_DIR, IN_CONTAINER, avatar_dir, _deep_merge,
                      current_access_token, emby_cfg, load_config, public_base_url,
-                     roots_to_scan, update_config)
+                     public_config, roots_to_scan, update_config)
 from .db import connect, db, query_all, query_one
 from .jobs import SCAN, SCRAPE, ACTRESS_FETCH, NFO_EXPORT
 
@@ -45,6 +45,7 @@ log = logging.getLogger("avm.stream")
 
 # 按领域拆出的子路由（阶段 2）：路径与行为不变，只是文件分开。
 from .routers import adcheck as _adcheck_api        # noqa: E402
+from .routers import ai_actions as _ai_actions_api  # noqa: E402
 from .routers import covers as _covers_api          # noqa: E402
 from .routers import ext as _ext_api                # noqa: E402
 from .routers import ingest as _ingest_api          # noqa: E402
@@ -55,6 +56,7 @@ from .routers import subtitles as _subtitles_api    # noqa: E402
 from .routers import tags as _tags_api              # noqa: E402
 
 router.include_router(_adcheck_api.router)
+router.include_router(_ai_actions_api.router)
 router.include_router(_covers_api.router)
 router.include_router(_ext_api.router)
 router.include_router(_ingest_api.router)
@@ -1871,133 +1873,41 @@ def _ai_plot_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             "model": ai_core.AIConfig.from_config(load_config(refresh=True)).model}
 
 
+def _ai_tags_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """批量 AI 标签：只写 tags_ai 待定区，不直接进正式标签库。"""
+    cfg = load_config(refresh=True)
+    if not ai_mod.is_available(cfg):
+        raise ValueError("AI 未启用：请先在 AI 中心配置模型并启用")
+    with db() as conn:
+        movie = store.movie_detail(conn, movie_id)
+        if not movie:
+            raise ValueError("影片不存在")
+        pending = movie.get("tags_ai") or []
+        if pending and str(payload.get("mode") or "skip") != "replace":
+            return {"skipped": True, "count": len(pending),
+                    "model": ai_core.AIConfig.from_config(cfg).model}
+        names = ai_mod.suggest_tags(movie, cfg)
+        store.update_movie(conn, movie_id, {"tags_ai": names})
+        stored = store.movie_detail(conn, movie_id) or {}
+        conn.commit()
+    return {"tags": len(stored.get("tags_ai") or []),
+            "model": ai_core.AIConfig.from_config(cfg).model}
+
+
 ai_jobs.register_handler("translate", _ai_translate_handler)
 ai_jobs.register_handler("plot", _ai_plot_handler)
+ai_jobs.register_handler("tags", _ai_tags_handler)
 
 # 每种任务支持的范围预设：前端据此渲染下拉，后端只做白名单校验
-_AI_SCOPES: Dict[str, List[str]] = {
-    "translate": ["untranslated", "all_subtitled", "failed", "ids", "latest", "filters"],
-    "plot": ["no_plot", "from_meta", "failed", "ids", "latest", "filters"],
-}
+_AI_SCOPES: Dict[str, List[str]] = ai_job_scope.SCOPES
 
 # 翻译目标语言（与 translate.TARGETS 同源，前端下拉直接用它）
 _AI_TARGETS = list(translate.TARGETS)
 
 
-def _parse_ids(raw: Any) -> List[int]:
-    if isinstance(raw, str):
-        raw = [s for s in raw.replace("，", ",").split(",") if s.strip()]
-    out: List[int] = []
-    for i in raw or []:
-        s = str(i).strip()
-        if s.isdigit():
-            out.append(int(s))
-    return out
-
-
-def _filter_clauses(filters: Dict[str, Any]) -> tuple:
-    """把前端筛选条件翻成 SQL 片段（只支持媒体库常用的那几项）。"""
-    clauses: List[str] = []
-    args: List[Any] = []
-    f = filters or {}
-    if f.get("genre"):
-        clauses.append("EXISTS(SELECT 1 FROM movie_genre mg JOIN genres g ON g.id=mg.genre_id "
-                       "WHERE mg.movie_id=m.id AND g.name=?)")
-        args.append(str(f["genre"]))
-    if f.get("actress"):
-        clauses.append("EXISTS(SELECT 1 FROM movie_actress ma JOIN actresses a "
-                       "ON a.id=ma.actress_id WHERE ma.movie_id=m.id AND a.name=?)")
-        args.append(str(f["actress"]))
-    if f.get("studio"):
-        clauses.append("EXISTS(SELECT 1 FROM studios st WHERE st.id=m.studio_id AND st.name=?)")
-        args.append(str(f["studio"]))
-    if f.get("series"):
-        clauses.append("EXISTS(SELECT 1 FROM series se WHERE se.id=m.series_id AND se.name=?)")
-        args.append(str(f["series"]))
-    if f.get("year"):
-        clauses.append("m.year = ?")
-        args.append(int(f["year"]))
-    if f.get("q"):
-        clauses.append("(m.code LIKE ? OR m.title LIKE ?)")
-        like = "%" + str(f["q"]) + "%"
-        args.extend([like, like])
-    return clauses, args
-
-
 def _ai_scope_ids(kind: str, payload: Dict[str, Any]) -> List[int]:
-    """按范围预设解析出影片 id 列表（新的批量任务入口）。"""
-    scope = str(payload.get("scope") or "").strip()
-    if not scope:
-        # 兼容老请求体：{ids} 或 {latest}
-        scope = "ids" if (payload.get("ids") or payload.get("latest")) else ""
-    if scope not in _AI_SCOPES.get(kind, []):
-        raise ValueError("不支持的范围：%s（可用：%s）"
-                         % (scope or "空", "/".join(_AI_SCOPES.get(kind, []))))
-
-    ids = _parse_ids(payload.get("ids"))
-    if ids:
-        return ids[:500]
-
-    target = str(payload.get("target") or "zh-Hans")
-    clauses: List[str] = []
-    args: List[Any] = []
-
-    if scope == "failed":
-        from_batch = str(payload.get("from_batch") or "").strip()
-        with db() as conn:
-            if not from_batch:
-                last = query_one(
-                    conn,
-                    "SELECT id FROM ai_batches WHERE kind=? ORDER BY created_at DESC, "
-                    "rowid DESC LIMIT 1", (kind,))
-                if not last:
-                    return []
-                from_batch = last["id"]
-            rows = query_all(
-                conn,
-                "SELECT DISTINCT movie_id FROM ai_jobs WHERE batch_id=? AND status IN "
-                "('failed','skipped','cancelled')", (from_batch,))
-        return [int(r["movie_id"]) for r in rows][:500]
-
-    if kind == "translate" and scope in ("untranslated", "all_subtitled"):
-        clauses.append("(m.embed_sub=1 OR EXISTS(SELECT 1 FROM movie_subtitles s "
-                       "WHERE s.movie_id=m.id))")
-        if scope == "untranslated":
-            # 旧数据里在线/本地字幕写的是「简体中文」这类展示名，AI 译文写
-            # zh-Hans；只比 target 会把已有中文字幕的片误判成未翻译。
-            langs = subqc.lang_equivalents(target)
-            clauses.append("NOT EXISTS(SELECT 1 FROM movie_subtitles s2 "
-                           "WHERE s2.movie_id=m.id AND s2.lang IN (%s))"
-                           % ",".join("?" for _ in langs))
-            args.extend(langs)
-    elif kind == "plot":
-        if scope == "no_plot":
-            clauses.append("COALESCE(TRIM(m.plot), '') = ''")
-        elif scope == "from_meta":
-            clauses.append("m.plot_source = 'ai-meta'")
-
-    f_clauses, f_args = _filter_clauses(payload.get("filters") or {})
-    clauses.extend(f_clauses)
-    args.extend(f_args)
-
-    limit = payload.get("limit")
-    try:
-        n = int(limit or 200)
-    except (TypeError, ValueError):
-        n = 200
-    n = max(1, min(500, n))
-
-    # 归档影片已从正常视图隐藏，批量任务也不该再选中它们：没有文件，
-    # 翻译 / 简介跑起来只会失败，白白消耗额度。
-    clauses.append("COALESCE(m.archived_at,'') = ''")
-
-    sql = "SELECT m.id FROM movies m"
-    if clauses:
-        sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY m.id DESC LIMIT ?"
-    with db() as conn:
-        rows = query_all(conn, sql, tuple(args) + (n,))
-    return [int(r["id"]) for r in rows]
+    """兼容旧调用：范围解析统一走 ``ai_job_scope``。"""
+    return ai_job_scope.scope_ids(kind, payload)
 
 
 @router.post("/ai/jobs/preview")
@@ -2019,7 +1929,7 @@ def ai_jobs_preview(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any
                 "SELECT id, code, title, plot, embed_sub FROM movies WHERE id IN (%s) "
                 "ORDER BY id DESC" % ph, tuple(ids[:10]))
     # 粗估：翻译按每部约 8k 字、简介按每次约 6k 字（真实值取决于字幕长度）
-    per = 8000 if kind == "translate" else 6000
+    per = {"translate": 8000, "plot": 6000, "tags": 1500}.get(kind, 6000)
     return {"ok": True, "kind": kind, "count": len(ids),
             "sample": sample, "estimate_chars": len(ids) * per, "ids": ids}
 
@@ -2969,9 +2879,11 @@ def ai_agent_run(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     from . import agent as agent_mod
     cfg = load_config(refresh=True)
     movie = payload.get("movie") if isinstance(payload.get("movie"), dict) else None
+    session_id = str(payload.get("session_id") or "").strip()
     try:
         return agent_mod.run_agent(question, cfg, movie=movie,
-                                   history=_chat_history(payload.get("history")))
+                                   history=_chat_history(payload.get("history")),
+                                   session_id=session_id)
     except ai_core.AiError as e:
         raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:                               # noqa: BLE001 接口层统一兜底
@@ -2991,11 +2903,13 @@ def ai_agent_stream(payload: Dict[str, Any] = Body(default={})) -> StreamingResp
     from . import agent as agent_mod
     cfg = load_config(refresh=True)
     movie = payload.get("movie") if isinstance(payload.get("movie"), dict) else None
+    session_id = str(payload.get("session_id") or "").strip()
 
     def gen():
         try:
             for ev in agent_mod.iter_agent(question, cfg, movie=movie,
-                                           history=_chat_history(payload.get("history"))):
+                                           history=_chat_history(payload.get("history")),
+                                           session_id=session_id):
                 yield "data: %s\n\n" % json.dumps(ev, ensure_ascii=False)
         except Exception as e:                       # noqa: BLE001 流里出错只能作为事件下发
             yield "data: %s\n\n" % json.dumps(
@@ -3018,6 +2932,53 @@ def ai_websearch_check(payload: Dict[str, Any] = Body(default={})) -> Dict[str, 
     """联网搜索连通性自检：把「没开 JSON 输出」「限流」「Key 无效」翻译成人话。"""
     from . import websearch as ws_mod
     return ws_mod.check(load_config(refresh=True), str(payload.get("query") or "test"))
+
+
+@router.post("/movies/{movie_id}/scrape/preview")
+def scrape_preview(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """刮削预览：真实抓取但不写库，返回逐字段差异、来源与锁定状态。
+
+    只读探测，可携带 ``provider`` 指定单个数据源（换源前先看它会带来什么）。
+    """
+    cfg = load_config(refresh=True)
+    plist = providers.build_providers(cfg)
+    only = str(payload.get("provider") or "").strip()
+    with db() as conn:
+        return scraper.preview_scrape(conn, movie_id, plist, cfg, only=only)
+
+
+@router.post("/movies/{movie_id}/scrape/apply")
+def scrape_apply_preview(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """应用刮削预览：只写用户勾选的字段，并保存字段锁调整。
+
+    body: { "token": "...", "fields": {"title": "apply", "plot": "keep"},
+            "locks": {"title": true} }
+    """
+    token = str(payload.get("token") or "").strip()
+    if not token:
+        raise HTTPException(400, "缺少预览标识，请先预览再应用")
+    cfg = load_config(refresh=True)
+    with db() as conn:
+        result = scraper.apply_scrape_preview(
+            conn, movie_id, token,
+            payload.get("fields") or {},
+            payload.get("locks") or {},
+            cfg,
+        )
+    if not result.get("ok"):
+        raise HTTPException(410, result.get("reason") or "预览已过期，请重新预览")
+    return result
+
+
+@router.put("/movies/{movie_id}/locks")
+def movie_locks_update(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """设置字段锁：锁定字段在后续刮削（含强制刮削）中永不被覆盖。"""
+    with db() as conn:
+        if not query_one(conn, "SELECT id FROM movies WHERE id = ?", (movie_id,)):
+            raise HTTPException(404, "影片不存在")
+        locks = store.set_field_locks(conn, movie_id, payload.get("locks") or {})
+        conn.commit()
+    return {"ok": True, "locks": locks}
 
 
 @router.post("/movies/{movie_id}/scrape")
@@ -3080,24 +3041,13 @@ def nfo_export_batch(payload: Dict[str, Any] = Body(default={})) -> Dict[str, An
     """批量导出：不传 ids 时导出全库已刮削的影片。后台任务，前端轮询 /nfo/export/status。"""
     ids = payload.get("ids") or []
     force = bool(payload.get("force", False))
-    only_scraped = bool(payload.get("only_scraped", True)) and not force
-    with db() as conn:
-        targets = nfo_writer.select_targets(conn, ids, only_scraped=only_scraped)
-    if not targets:
+    try:
+        res = nfo_writer.start_export(ids, force=force)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+    if not res.get("total"):
         return {"ok": True, "total": 0, "message": "没有需要导出的影片"}
-    if not NFO_EXPORT.start():
-        raise HTTPException(409, "已有导出任务在执行中")
-    cfg = load_config(refresh=True)
-
-    def worker() -> None:
-        try:
-            nfo_writer.run_export(targets, cfg, force=force, job=NFO_EXPORT)
-        except Exception as exc:  # run_export 内部已兜底，这里再保一层
-            NFO_EXPORT.error(str(exc))
-            NFO_EXPORT.finish(f"导出失败：{exc}")
-
-    threading.Thread(target=worker, name="nfo-export", daemon=True).start()
-    return {"ok": True, "total": len(targets)}
+    return {"ok": True, "total": res["total"]}
 
 
 @router.get("/nfo/export/status")
@@ -3942,48 +3892,9 @@ def _verify_credential(request: Request, payload: Dict[str, Any], action: str) -
 
 @router.get("/config")
 def get_config() -> Dict[str, Any]:
-    cfg = load_config(refresh=True)
-    # 安全：以下字段是凭据或凭据材料，任何情况下都不下发（前端需要的信息走专用接口）：
-    #   privacy.pin_hash    —— 可离线爆破快速解锁码，进而绕过隐私锁定
-    #   server.access_token —— 长期令牌；/api/server/info 只给掩码，
-    #                          看完整值必须再输一次令牌（/api/server/reveal-token）
-    #   server.totp_*       —— 两步验证密钥、备用码哈希与防重放步数
-    # 前端只用「是否已设置」这类布尔量：解锁码走 /api/privacy/state，
-    # 令牌走 /api/server/info，TOTP 走 /api/auth/totp。
-    privacy = cfg.get("privacy")
-    if isinstance(privacy, dict):
-        privacy.pop("pin_hash", None)
-    server = cfg.get("server")
-    if isinstance(server, dict):
-        for field in ("access_token", "totp_secret", "totp_recovery", "totp_last_step"):
-            server.pop(field, None)
-    # emby.api_key —— 第三方媒体服务器的长期凭据，同样不随配置下发
-    emby_section = cfg.get("emby")
-    if isinstance(emby_section, dict):
-        emby_section.pop("api_key", None)
-    # metatube.token —— 本地刮削服务的访问令牌，按凭据处理，前端只知道「是否已设置」
-    mt_section = cfg.get("metatube")
-    if isinstance(mt_section, dict):
-        mt_section.pop("token", None)
-    # AI 密钥：ai.api_key 与模型池里每条 models[].api_key 都不下发。
-    # 前端改模型走 /ai/models（密钥用掩码回填），AI 中心改隐私开关只写 insights 字段，
-    # 都不依赖这里返回明文。
-    ai_section = cfg.get("ai")
-    if isinstance(ai_section, dict):
-        ai_section.pop("api_key", None)
-        for m in (ai_section.get("models") or []):
-            if isinstance(m, dict):
-                m.pop("api_key", None)
-    # 字幕源凭据：opensubtitles / assrt 的 Key 与自定义源请求头里的密钥都不下发，
-    # 前端只知道「是否已设置」（/api/subtitles/sources）。
-    sub_section = cfg.get("subtitles")
-    if isinstance(sub_section, dict):
-        sub_section.pop("opensubtitles_key", None)
-        sub_section.pop("assrt_token", None)
-        for s in (sub_section.get("custom_sources") or []):
-            if isinstance(s, dict):
-                s.pop("headers", None)
-    return cfg
+    # 统一走 config.public_config()：凭据剥离规则只维护一份，AI 助手的
+    # settings_search 也复用同一份脱敏结果。
+    return public_config(load_config(refresh=True))
 
 
 @router.put("/config")
@@ -4578,12 +4489,54 @@ def api_list_tags() -> Dict[str, Any]:
 def promote_ai_tags(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     """AI 建议转正：新标签以 source='ai' 入库，已有标签只加关联；随后清待定区。"""
     names = payload.get("names") or []
+    op_id = uuid.uuid4().hex[:12]
     with db() as conn:
         if not store.movie_detail(conn, movie_id):
             raise HTTPException(status_code=404, detail="影片不存在")
-        r = store.promote_ai_tags(conn, movie_id, names)
+        r = store.promote_ai_tags_batch(
+            conn, [{"movie_id": movie_id, "names": names}], op_id)
         r["movie"] = store.movie_detail(conn, movie_id)
         return r
+
+
+@router.get("/ai/tags/pending")
+def ai_tags_pending(limit: int = 100, offset: int = 0) -> Dict[str, Any]:
+    """AI 待审阅标签列表：有 tags_ai 的影片 + 已有 / 忽略 / 锁定标签。"""
+    with db() as conn:
+        return store.ai_tag_pending(conn, limit, offset)
+
+
+@router.post("/ai/tags/reject")
+def ai_tags_reject(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """从待审阅区移除建议，不创建正式标签。"""
+    try:
+        movie_id = int(payload.get("movie_id") or 0)
+    except (TypeError, ValueError):
+        movie_id = 0
+    if not movie_id:
+        raise HTTPException(400, "缺少 movie_id")
+    with db() as conn:
+        if not store.movie_detail(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        return store.reject_ai_tags(conn, movie_id, payload.get("names") or [])
+
+
+@router.post("/ai/tags/promote")
+def ai_tags_promote(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """批量转正 AI 标签：写入正式关联并记录可撤销的转正日志。"""
+    items = payload.get("items") or []
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, "items 不能为空")
+    op_id = uuid.uuid4().hex[:12]
+    with db() as conn:
+        return store.promote_ai_tags_batch(conn, items, op_id)
+
+
+@router.post("/ai/tags/undo")
+def ai_tags_undo(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """撤销最近一次（或指定 op_id）的 AI 标签转正。"""
+    with db() as conn:
+        return store.undo_ai_tag_promotions(conn, str(payload.get("op_id") or ""))
 
 
 @router.post("/tags/cleanup")
@@ -4702,16 +4655,27 @@ def dedup_scan() -> Dict[str, Any]:
         return dedupe.scan(conn)
 
 
+@router.get("/movies/{movie_id}/versions")
+def movie_versions(movie_id: int) -> Dict[str, Any]:
+    """单片版本对比：原版 / LTX / 中字 / 无码 / 4K / 分片与推荐保留项。"""
+    with db() as conn:
+        data = dedupe.movie_versions(conn, movie_id)
+    if not data:
+        raise HTTPException(404, "影片不存在")
+    return {"ok": True, **data}
+
+
 @router.post("/dedup/resolve")
 def dedup_resolve(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     kind = str(payload.get("kind", "exact"))
     keep_file_id = int(payload.get("keep_file_id", 0))
     delete_files = bool(payload.get("delete_files", False))
+    confirm_drop_original = bool(payload.get("confirm_drop_original", False))
     if kind not in {"exact", "version"}:
         raise HTTPException(400, "kind 仅支持 exact / version")
     with db() as conn:
-        removed = dedupe.resolve_group(conn, kind, keep_file_id, delete_files)
-    return {"ok": True, "removed": removed}
+        return dedupe.resolve_group_checked(
+            conn, kind, keep_file_id, delete_files, confirm_drop_original)
 
 
 @router.get("/quality")

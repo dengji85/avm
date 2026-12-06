@@ -13,7 +13,8 @@ import { toast } from '../../utils.js'
 const NFO_DEFAULTS = {
   enabled: false, write_nfo: true, write_cover: true, write_fanart: true,
   image_naming: 'numbered', nfo_naming: 'match-video', on_conflict: 'skip',
-  backup: true, rating_field: 'userrating', path_map: [], notify_emby: true,
+  backup: true, rating_field: 'userrating', title_mode: 'default',
+  title_template: '{title}', path_map: [], notify_emby: true,
 }
 
 const cfg = reactive({ ...NFO_DEFAULTS })
@@ -55,6 +56,8 @@ async function save() {
       write_fanart: !!cfg.write_fanart, image_naming: cfg.image_naming || 'numbered',
       nfo_naming: cfg.nfo_naming || 'match-video', on_conflict: cfg.on_conflict || 'skip',
       backup: !!cfg.backup, rating_field: cfg.rating_field || 'userrating',
+      title_mode: cfg.title_mode || 'default',
+      title_template: cfg.title_template || '{title}',
       path_map: parsePathMap(pathMapText.value), notify_emby: !!cfg.notify_emby,
     } })
     toast(t('settings.exportSaved'), 'ok')
@@ -176,6 +179,21 @@ onBeforeUnmount(() => clearTimeout(timer))
               <option value="overwrite">{{ $t('settings.conflictOverwrite') }}</option>
             </select>
             <span class="hint">{{ $t('settings.conflictHint') }}</span>
+          </div>
+          <div class="field">
+            <label>{{ $t('settings.nfoTitleMode') }}</label>
+            <select v-model="cfg.title_mode" class="sel">
+              <option value="default">{{ $t('settings.nfoTitleDefault') }}</option>
+              <option value="without_code">{{ $t('settings.nfoTitleNoCode') }}</option>
+              <option value="code_only">{{ $t('settings.nfoTitleCodeOnly') }}</option>
+              <option value="custom">{{ $t('settings.nfoTitleCustom') }}</option>
+            </select>
+            <span class="hint">{{ $t('settings.nfoTitleModeHint') }}</span>
+          </div>
+          <div v-if="cfg.title_mode === 'custom'" class="field">
+            <label>{{ $t('settings.nfoTitleTemplate') }}</label>
+            <input v-model="cfg.title_template" :placeholder="'{title}'" />
+            <span class="hint">{{ $t('settings.nfoTitleTemplateHint') }}</span>
           </div>
           <div class="field">
             <label>{{ $t('settings.pathMap') }}</label>

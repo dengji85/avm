@@ -99,6 +99,30 @@
   background: var(--c-warn-soft); color: var(--c-warn);
   font-size: var(--fs-xs); line-height: 1.6;
 }
+/* 欢迎区的管理能力提示：中性底，别和「未接入模型」的警告条混在一起 */
+.asst-manage-hint {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  padding: 8px 10px; border-radius: var(--r-sm);
+  background: var(--c-surface-2); border: 1px dashed var(--c-line);
+}
+.asst-manage-hint p { margin: 0; font-size: var(--fs-xs); line-height: 1.6; color: var(--c-text-3); }
+.asst-link {
+  padding: 0; border: 0; background: none; cursor: pointer;
+  font-size: var(--fs-xs); color: var(--c-primary);
+}
+.asst-link:hover { color: var(--c-primary-h); text-decoration: underline; }
+/* 主动摘要：打开面板先给一眼库况 */
+.asst-digest {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border-radius: var(--r-sm);
+  background: var(--c-surface-2); border: 1px solid var(--c-line);
+}
+.asst-digest-title { margin: 0; font-size: var(--fs-xs); font-weight: 600; color: var(--c-text-2); }
+/* 记住的找片偏好：一行小字，可随时清掉 */
+.asst-pref-line {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin: 0; font-size: var(--fs-xs); color: var(--c-text-3);
+}
 
 .asst-row-user { display: flex; justify-content: flex-end; align-items: flex-end; gap: 6px; }
 /* 历史输入词的复制按钮：悬停浮现；触屏设备（narrow）常显 */
@@ -152,8 +176,14 @@
   border-top: 1px solid var(--c-line);
   background: var(--c-surface-2);
 }
-.asst-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+/* 快捷问题只保留一行：横向滚动，绝不把输入框挤出面板 */
+.asst-chips {
+  display: flex; gap: 6px; flex-wrap: nowrap;
+  overflow-x: auto; scrollbar-width: none;
+}
+.asst-chips::-webkit-scrollbar { display: none; }
 .asst-chip {
+  flex: none; white-space: nowrap;
   padding: 3px 10px; border-radius: 999px;
   font-size: var(--fs-xs); line-height: 1.6;
   background: var(--c-surface); border: 1px solid var(--c-line);

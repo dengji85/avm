@@ -92,10 +92,26 @@ function rowVal(r) {
                  :selectable="false" :reason="m.__reason || ''" @open="ws.gotoMovie(m.id)" />
     </div>
 
-    <p v-else-if="lib.done && !lib.loading && !lib.rows.length" class="asst-hint">
+    <div v-if="lib.items.length" class="asst-actions">
+      <button class="btn tiny ghost" @click="chat.followUp('actress')">{{ $t('ai.chat.moreActress') }}</button>
+      <button class="btn tiny ghost" @click="chat.followUp('series')">{{ $t('ai.chat.moreSeries') }}</button>
+      <button class="btn tiny ghost" @click="chat.followUp('studio')">{{ $t('ai.chat.moreStudio') }}</button>
+      <button v-if="lib.kind === 'search'" class="btn tiny ghost" @click="chat.moreResults()">
+        {{ $t('ai.chat.moreResults') }}
+      </button>
+    </div>
+
+    <p v-else-if="lib.done && !lib.loading && !lib.rows.length && !lib.answer" class="asst-hint">
       {{ $t('ai.chat.none') }}
       <span v-if="!ai.ready">{{ $t('ai.chat.localHint') }}</span>
     </p>
+
+    <div v-if="lib.links && lib.links.length" class="asst-actions">
+      <button v-for="(l, i) in lib.links" :key="i" class="btn tiny ghost"
+              @click="chat.openLink(l)">
+        {{ l.label || $t('ai.chat.openLink') }}
+      </button>
+    </div>
 
     <p v-if="lib.error" class="asst-err">{{ lib.error }}</p>
   </AiCard>

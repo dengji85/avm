@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import tempfile
 import threading
 from itertools import islice
@@ -87,15 +88,23 @@ def apply_metadata(conn, movie_id: int, meta: Dict[str, Any], cfg: Dict[str, Any
     if not current:
         return {"changed": []}
 
+    # 字段锁：用户在预览里确认过「这个字段是对的」，后续任何刮削（含强制）都不覆盖。
+    # 放在写入层而不是 UI 层，批量刮削 / 定时刮削 / 换源重试同样受保护。
+    locks = current.get("field_locks") or {}
+
+    def _locked(field: str) -> bool:
+        return bool(locks.get(field))
+
     payload: Dict[str, Any] = {}
     for field in _TEXT_FIELDS:
-        if field in meta and not _is_bad_text(meta[field]) and (overwrite or _is_empty(current.get(field))):
+        if (field in meta and not _locked(field) and not _is_bad_text(meta[field])
+                and (overwrite or _is_empty(current.get(field)))):
             payload[field] = meta[field]
     # 扫描阶段的标题只是从文件名猜的，遇到真标题应当替换：
     # - 标题为空或等于番号（只有番号可用）时，任何源的真标题都可替换；
     # - 本地 NFO/JSON 是用户整理的权威数据，若该片还没正式刮削过
     #   （scraped_at 为空），允许它覆盖扫描阶段从文件名猜出的标题。
-    if meta.get("title") and not _is_bad_text(meta.get("title")):
+    if meta.get("title") and not _is_bad_text(meta.get("title")) and not _locked("title"):
         is_local = str(meta.get("source") or "").startswith("local_nfo")
         if (current.get("title") in (current.get("code"), "", None)
                 or (is_local and not current.get("scraped_at"))):
@@ -107,9 +116,9 @@ def apply_metadata(conn, movie_id: int, meta: Dict[str, Any], cfg: Dict[str, Any
     if src_code and not _is_bad_text(src_code) and not current.get("has_code"):
         payload["code"] = src_code
 
-    if "runtime" in meta and (overwrite or _is_empty(current.get("runtime"))):
+    if "runtime" in meta and not _locked("runtime") and (overwrite or _is_empty(current.get("runtime"))):
         payload["runtime"] = meta["runtime"]
-    if "rating" in meta and (overwrite or _is_empty(current.get("rating"))):
+    if "rating" in meta and not _locked("rating") and (overwrite or _is_empty(current.get("rating"))):
         # 刮削源多为 0–10 分（javbus 等），界面是 5 星制 → 折半统一口径
         try:
             raw = float(meta["rating"] or 0)
@@ -118,11 +127,11 @@ def apply_metadata(conn, movie_id: int, meta: Dict[str, Any], cfg: Dict[str, Any
         payload["rating"] = round(raw / 2.0, 1) if raw > 5 else round(raw, 1)
 
     for field in ("studio", "publisher", "series"):
-        if meta.get(field) and (overwrite or _is_empty(current.get(field))):
+        if meta.get(field) and not _locked(field) and (overwrite or _is_empty(current.get(field))):
             payload[field] = meta[field]
 
     for field in ("actresses", "genres", "tags"):
-        if meta.get(field) and (overwrite or not current.get(field)):
+        if meta.get(field) and not _locked(field) and (overwrite or not current.get(field)):
             payload[field] = meta[field]
 
     if payload:
@@ -130,7 +139,7 @@ def apply_metadata(conn, movie_id: int, meta: Dict[str, Any], cfg: Dict[str, Any
         store.update_movie(conn, movie_id, payload, tag_source="scraper")
 
     cover_changed = False
-    if cfg.get("cover", {}).get("download", True) and meta.get("cover"):
+    if cfg.get("cover", {}).get("download", True) and meta.get("cover") and not _locked("cover"):
         # 覆盖策略交给 save_cover：force（重刮覆盖）/ 抽帧占位 / 新图明显更好，三者之一才换
         before_cover = str(current.get("cover") or "")
         before_sig = images.cover_signature(before_cover)
@@ -144,7 +153,7 @@ def apply_metadata(conn, movie_id: int, meta: Dict[str, Any], cfg: Dict[str, Any
             saved != before_cover or images.cover_signature(saved) != before_sig)
 
     fanart_changed = False
-    if cfg.get("media", {}).get("fanart_download", True) and meta.get("fanart"):
+    if cfg.get("media", {}).get("fanart_download", True) and meta.get("fanart") and not _locked("fanart"):
         if overwrite or not current.get("fanart"):
             fanart_changed = bool(save_fanart(conn, current, str(meta["fanart"]), cfg,
                                               source=meta.get("source", "scrape")))
@@ -491,6 +500,290 @@ def scrape_one(conn, movie_id: int, providers: List[Any], cfg: Dict[str, Any],
     return {"ok": True, "provider": primary_name, **result}
 
 
+# ---------------------------------------------------------------- 刮削预览
+#
+# 预览 = 真实抓取一遍但不写库，把「每个字段将变成什么、来自哪个源、是否已锁定」
+# 交给用户逐项确认。确认结果按预览 token 暂存在内存里，应用时直接用同一份抓取
+# 结果写库，避免用户点「应用」又重新联网抓一次（既慢又可能抓到不同数据）。
+
+_PREVIEW_TTL = 900
+_PREVIEW_MAX = 20
+_PREVIEW_CACHE: Dict[str, Dict[str, Any]] = {}
+_PREVIEW_LOCK = threading.Lock()
+
+#: 预览展示顺序：文本 → 数值 → 分类 → 图片
+_PREVIEW_TEXT = ("title", "original_title", "plot", "release_date", "director")
+_PREVIEW_LIST = ("actresses", "genres", "tags")
+_PREVIEW_TAXONOMY = ("studio", "publisher", "series")
+
+
+def _preview_names(value: Any) -> List[str]:
+    """把元数据 / 影片字段统一成名称列表（列表、逗号串、dict 混排都能吃）。"""
+    if not value:
+        return []
+    if isinstance(value, str):
+        items: List[Any] = value.split(",")
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    out: List[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("name") or item.get("title") or ""
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _preview_numbers(value: Any) -> float:
+    try:
+        return float(str(value or 0).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fetch_for_preview(movie: Dict[str, Any], providers: List[Any]):
+    """只抓不写：返回合并后的元数据、主源、逐字段来源、逐源状态。"""
+    primary_meta: Optional[Dict[str, Any]] = None
+    primary_name = ""
+    field_sources: Dict[str, str] = {}
+    best_cover = None
+    per_provider: List[Dict[str, Any]] = []
+
+    run_providers = providers
+    if not str(movie.get("code") or "").strip():
+        run_providers = [p for p in providers if p.name == "local_nfo"]
+
+    for provider in run_providers:
+        t0 = time.monotonic()
+        try:
+            if not provider.can_handle(movie):
+                per_provider.append({
+                    "provider": provider.name, "status": "skip",
+                    "reason": "番号类型不在本源收录范围",
+                    "elapsed_ms": 0,
+                })
+                continue
+        except Exception:
+            pass
+        try:
+            meta = provider.fetch(movie)
+        except Exception as exc:
+            cls = _classify_error(exc)
+            per_provider.append({
+                "provider": provider.name, "status": cls,
+                "reason": (getattr(provider, "last_error", "") or f"{type(exc).__name__}: {exc}")[:400],
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            })
+            continue
+        if not meta:
+            raw = getattr(provider, "last_error", "") or ""
+            per_provider.append({
+                "provider": provider.name,
+                "status": "blocked" if raw and _looks_blocked_reason(raw) else "miss",
+                "reason": raw or "无匹配结果",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            })
+            continue
+        per_provider.append({
+            "provider": provider.name, "status": "ok", "reason": "命中",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        })
+        if primary_meta is None:
+            primary_meta = meta
+            primary_name = provider.name
+            field_sources = {
+                k: provider.name for k, v in meta.items()
+                if k != "source" and v not in (None, "", [], 0)
+            }
+        else:
+            merged = dict(primary_meta)
+            for key, val in meta.items():
+                if key in ("source", "cover") or val in (None, "", [], 0):
+                    continue
+                cur = merged.get(key)
+                if cur in (None, "", [], 0):
+                    merged[key] = val
+                    field_sources[key] = provider.name
+                elif isinstance(cur, list) and isinstance(val, list):
+                    extra = [x for x in val if x and x not in cur]
+                    if extra:
+                        merged[key] = cur + extra
+                        field_sources[key] = (
+                            f"{field_sources.get(key) or primary_name}+{provider.name}")
+            primary_meta = merged
+        url = str(meta.get("cover") or "").strip()
+        if url:
+            rank = _cover_rank(provider.name)
+            if best_cover is None or rank < best_cover[0]:
+                best_cover = (rank, url, provider.name)
+
+    if primary_meta and best_cover and str(primary_meta.get("cover") or "") != best_cover[1]:
+        primary_meta = dict(primary_meta)
+        primary_meta["cover"] = best_cover[1]
+        field_sources["cover"] = best_cover[2]
+    return primary_meta, primary_name, field_sources, per_provider
+
+
+def _build_preview_fields(movie: Dict[str, Any], meta: Dict[str, Any],
+                          field_sources: Dict[str, str], primary_name: str) -> List[Dict[str, Any]]:
+    locks = movie.get("field_locks") or {}
+    out: List[Dict[str, Any]] = []
+
+    def add(field: str, kind: str, current: Any, proposed: Any, changed: bool,
+            source: str = "") -> None:
+        out.append({
+            "field": field, "kind": kind,
+            "current": current, "proposed": proposed,
+            "changed": bool(changed), "locked": bool(locks.get(field)),
+            "source": source or field_sources.get(field) or primary_name,
+        })
+
+    for field in _PREVIEW_TEXT:
+        proposed = str(meta.get(field) or "").strip()
+        if _is_bad_text(proposed):
+            continue
+        current = str(movie.get(field) or "").strip()
+        if not proposed and not locks.get(field):
+            continue
+        add(field, "text", current, proposed, proposed != current)
+
+    if meta.get("runtime") or locks.get("runtime"):
+        current = int(movie.get("runtime") or 0)
+        proposed = int(meta.get("runtime") or 0)
+        add("runtime", "number", current, proposed, proposed != current)
+
+    if meta.get("rating") or locks.get("rating"):
+        current = round(_preview_numbers(movie.get("rating")), 1)
+        raw = _preview_numbers(meta.get("rating"))
+        proposed = round(raw / 2.0, 1) if raw > 5 else round(raw, 1)
+        add("rating", "number", current, proposed, proposed != current)
+
+    for field in _PREVIEW_TAXONOMY:
+        proposed = str(meta.get(field) or "").strip()
+        current = str(movie.get(field) or "").strip()
+        if not proposed and not locks.get(field):
+            continue
+        add(field, "text", current, proposed, proposed != current)
+
+    for field in _PREVIEW_LIST:
+        proposed = _preview_names(meta.get(field))
+        current = _preview_names(movie.get(field))
+        if not proposed and not locks.get(field):
+            continue
+        add(field, "list", current, proposed, proposed != current)
+
+    cover = str(meta.get("cover") or "").strip()
+    if cover or locks.get("cover"):
+        add("cover", "image", 1 if movie.get("cover") else 0, cover, bool(cover))
+    fanart = str(meta.get("fanart") or "").strip()
+    if fanart or locks.get("fanart"):
+        add("fanart", "image", 1 if movie.get("fanart") else 0, fanart, bool(fanart))
+
+    return out
+
+
+def preview_scrape(conn, movie_id: int, providers: List[Any], cfg: Dict[str, Any],
+                   only: str = "") -> Dict[str, Any]:
+    """刮削预览：真实抓取但不写库，返回逐字段差异与来源。"""
+    movie = store.movie_detail(conn, movie_id)
+    if not movie:
+        return {"ok": False, "reason": "影片不存在"}
+    plist = providers
+    if only:
+        plist = [p for p in providers if p.name == only]
+        if not plist:
+            return {"ok": False, "reason": f"未启用数据源：{only}"}
+    if not plist:
+        return {"ok": False, "reason": "没有启用任何元数据源"}
+
+    meta, primary_name, field_sources, per_provider = _fetch_for_preview(movie, plist)
+    if not meta:
+        return {
+            "ok": False,
+            "reason": "所有数据源均未命中",
+            "movie_id": movie_id,
+            "code": movie.get("code") or "",
+            "providers": per_provider,
+        }
+
+    now = time.time()
+    token = secrets.token_urlsafe(16)
+    with _PREVIEW_LOCK:
+        for key in [k for k, v in _PREVIEW_CACHE.items() if v.get("expires", 0) < now]:
+            _PREVIEW_CACHE.pop(key, None)
+        while len(_PREVIEW_CACHE) >= _PREVIEW_MAX:
+            _PREVIEW_CACHE.pop(next(iter(_PREVIEW_CACHE)))
+        _PREVIEW_CACHE[token] = {
+            "movie_id": int(movie_id), "meta": meta,
+            "provider": primary_name, "expires": now + _PREVIEW_TTL,
+        }
+
+    return {
+        "ok": True,
+        "movie_id": movie_id,
+        "code": movie.get("code") or "",
+        "provider": primary_name,
+        "source": meta.get("source") or primary_name,
+        "token": token,
+        "providers": per_provider,
+        "fields": _build_preview_fields(movie, meta, field_sources, primary_name),
+        "locks": dict(movie.get("field_locks") or {}),
+    }
+
+
+def apply_scrape_preview(conn, movie_id: int, token: str, decisions: Dict[str, Any],
+                         lock_patch: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """应用预览中用户勾选的字段，并保存字段锁调整。"""
+    with _PREVIEW_LOCK:
+        item = _PREVIEW_CACHE.get(token)
+        if item and item.get("expires", 0) < time.time():
+            _PREVIEW_CACHE.pop(token, None)
+            item = None
+        if not item or int(item.get("movie_id") or 0) != int(movie_id):
+            return {"ok": False, "reason": "预览已过期，请重新预览"}
+
+    meta = item.get("meta") or {}
+    chosen = {
+        str(k) for k, v in (decisions or {}).items()
+        if v in (True, 1, "1", "apply")
+    }
+    subset: Dict[str, Any] = {}
+    for field in chosen:
+        value = meta.get(field)
+        if value in (None, "", [], 0):
+            continue
+        subset[field] = value
+    if meta.get("source"):
+        subset["source"] = meta["source"]
+    # 女优头像 / 资料跟着 actresses 一起走，否则勾选女优后头像仍会丢
+    if "actresses" in subset:
+        for key in ("actress_avatars", "actress_profiles"):
+            if meta.get(key):
+                subset[key] = meta[key]
+
+    result: Dict[str, Any] = {"changed": []}
+    if subset:
+        try:
+            result = apply_metadata(conn, movie_id, subset, cfg, overwrite=True,
+                                    force_cover="cover" in subset)
+        except Exception:
+            conn.rollback()
+            raise
+    if lock_patch:
+        store.set_field_locks(conn, movie_id, lock_patch)
+    conn.commit()
+    with _PREVIEW_LOCK:
+        _PREVIEW_CACHE.pop(token, None)
+    return {
+        "ok": True,
+        "changed": result.get("changed") or [],
+        "movie": store.movie_detail(conn, movie_id),
+    }
+
+
 def scrape_one_parallel(movie: Dict[str, Any], providers: List[Any], cfg: Dict[str, Any],
                         overwrite: bool = False) -> Dict[str, Any]:
     """批量并行版：worker 线程内执行，不碰数据库。
@@ -739,6 +1032,43 @@ def _target_ids(conn, ids: Optional[List[int]], scope: str,
     if extra:
         return sorted(set(base) | set(extra))
     return base
+
+
+def preview_scrape_targets(conn, scope: str = "missing", limit: int = 8) -> Dict[str, Any]:
+    """批量刮削 / 补封面的影响面预览；只读，不启动任务。
+
+    scope 与 /scrape 一致：missing（还没抓过）、nocover（没封面）、retry（重试失败项）。
+    影响面与真正运行时使用同一套 _target_ids，避免「预览 10 部、实际跑 100 部」。
+    """
+    scope = str(scope or "missing").strip()
+    if scope not in ("missing", "nocover", "retry"):
+        raise ValueError("scope 只能是 missing / nocover / retry")
+    skip_ids = None
+    if scope != "retry":
+        try:
+            skip_ids = {r["movie_id"] for r in
+                        query_all(conn, "SELECT movie_id FROM scrape_skip")}
+        except Exception:
+            skip_ids = None
+    targets = _target_ids(conn, None, scope, skip_ids)
+    sample: List[Dict[str, Any]] = []
+    if targets:
+        take = targets[:max(1, min(20, int(limit or 8)))]
+        marks = ",".join("?" for _ in take)
+        rows = query_all(
+            conn,
+            "SELECT id, code, title, cover, scraped_at FROM movies "
+            "WHERE id IN (%s) ORDER BY id" % marks,
+            tuple(take),
+        )
+        sample = [{
+            "id": r["id"],
+            "code": r["code"] or "",
+            "title": r["title"] or "",
+            "has_cover": bool(r["cover"]),
+            "scraped": bool(r["scraped_at"]),
+        } for r in rows]
+    return {"scope": scope, "total": len(targets), "sample": sample}
 
 
 def _extract_remaining_covers(conn, cfg: Dict[str, Any], total: int) -> int:

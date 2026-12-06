@@ -198,6 +198,32 @@ def _add_hit(hits: Dict[str, Dict[str, Any]], name: str, confidence: int,
         cur["evidence"] = (str(cur["evidence"]) + "；" + evidence).strip("；")
 
 
+def describe_rules(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """返回内置规则及用户覆盖后的生效值，供设置页编辑。"""
+    tags_cfg = _tags_cfg(cfg)
+    overrides = tags_cfg.get("rules")
+    overrides = overrides if isinstance(overrides, dict) else {}
+    out: List[Dict[str, Any]] = []
+    for base in _RULES:
+        patch = overrides.get(base["id"])
+        patch = patch if isinstance(patch, dict) else {}
+        out.append({
+            "id": base["id"],
+            "tag": str(patch.get("tag") or base.get("tag") or ""),
+            "group": str(patch.get("group") or base.get("group") or ""),
+            "scopes": list(base.get("scopes") or ("filename",)),
+            "default_confidence": int(base.get("confidence") or 0),
+            "confidence": int(patch.get("confidence", base.get("confidence") or 0)),
+            "enabled": bool(patch.get("enabled", base.get("enabled", True))),
+            # 正则可以按规则覆盖；设置页的「高级」与测试工具都要看到当前生效值
+            "default_tag": str(base.get("tag") or ""),
+            "default_group": str(base.get("group") or ""),
+            "default_pattern": str(base.get("pattern") or ""),
+            "pattern": str(patch.get("pattern") or base.get("pattern") or ""),
+        })
+    return out
+
+
 def match_paths(paths: Sequence[str], folder: str = "",
                 cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """根据文件名 / 目录名生成标签候选，返回带置信度与证据的列表。"""

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,7 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import emby, images, store
 from . import nfo as nfo_mod
 from .config import COVER_DIR, fanart_dir, load_config, nfo_export_cfg
-from .db import connect, query_all
+from .db import connect, db, query_all
+from .jobs import NFO_EXPORT
 
 # 媒体服务器普遍支持、无需转换的图片扩展名
 _IMG_OK = {".jpg", ".jpeg", ".png"}
@@ -161,8 +163,11 @@ def _write_nfo(target: Path, movie: Dict[str, Any], poster: str, fanart: str,
         if ec.get("backup", True):
             _backup(target)
 
-    fresh = nfo_mod.build_nfo_root(movie, poster=poster, fanart=fanart,
-                                   rating_field=str(ec.get("rating_field") or "userrating"))
+    fresh = nfo_mod.build_nfo_root(
+        movie, poster=poster, fanart=fanart,
+        rating_field=str(ec.get("rating_field") or "userrating"),
+        title_mode=str(ec.get("title_mode") or "default"),
+        title_template=str(ec.get("title_template") or "{title}"))
     root = nfo_mod.merge_into(existing_root, fresh) if existing_root is not None else fresh
 
     tmp = target.with_name(target.name + ".tmp")
@@ -326,6 +331,35 @@ def select_targets(conn, ids: Optional[List[int]] = None,
     sql += " ORDER BY id"
     rows = query_all(conn, sql)
     return [int(r["id"]) for r in rows]
+
+
+def start_export(ids: Optional[List[int]] = None, force: bool = False) -> Dict[str, Any]:
+    """启动批量 NFO 导出；返回 total / task_id / started_at。
+
+    已有导出任务时抛 RuntimeError；没有目标时返回 total=0。
+    路由与助手草稿共用这一入口，避免两处各写一遍后台线程。
+    """
+    with db() as conn:
+        targets = select_targets(conn, ids, only_scraped=not force)
+    if not targets:
+        return {"total": 0}
+    if not NFO_EXPORT.start():
+        raise RuntimeError("已有导出任务在执行中")
+    cfg = load_config(refresh=True)
+
+    def worker() -> None:
+        try:
+            run_export(targets, cfg, force=force, job=NFO_EXPORT)
+        except Exception as exc:  # run_export 内部已兜底，这里再保一层
+            NFO_EXPORT.error(str(exc))
+            NFO_EXPORT.finish("导出失败：%s" % exc)
+
+    threading.Thread(target=worker, name="nfo-export", daemon=True).start()
+    return {
+        "total": len(targets),
+        "task_id": NFO_EXPORT.task_id,
+        "started_at": NFO_EXPORT.started_at,
+    }
 
 
 def run_export(ids: List[int], cfg: Dict[str, Any] | None = None, force: bool = False,

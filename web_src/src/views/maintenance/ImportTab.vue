@@ -2,14 +2,73 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { state } from '../../state.js'
 import {
-  importText, importLinks, probeStart, probeState, probeCancel,
+  importText, importLinks, parsePreview, probeStart, probeState, probeCancel,
 } from '../../api.js'
 import { toast } from '../../utils.js'
+import { t } from '../../i18n/index.js'
 
 const text = ref('')
 const scrape = ref(true)
 const busy = ref(false)
 const result = ref(null)
+
+/* ---------------- 文件名解析诊断 ----------------
+   入库前先看解析结果：番号、置信度、命中证据、推测出的属性（4K / 中字 / 无码…）。
+   识别错了可以直接改番号再导入，不用「先入库再去详情页抢救」。 */
+const nameInput = ref('')
+const nameRows = ref([])
+const nameParsing = ref(false)
+const nameImporting = ref(false)
+
+function flagList(row) {
+  const flags = []
+  if (row.hd4k) flags.push('4K')
+  else if (row.resolution) flags.push(row.resolution)
+  if (row.subtitle) flags.push(t('maint.importFlagSub'))
+  if (row.uncensored) flags.push(t('maint.importFlagUnc'))
+  if (row.leak) flags.push(t('maint.importFlagLeak'))
+  if (row.vr) flags.push('VR')
+  if (row.part > 1) flags.push(t('maint.importFlagPart', { n: row.part }))
+  return flags
+}
+
+const namePicked = computed(() => nameRows.value.filter((r) => r.include && r.codeEdit.trim()))
+const fixedCount = computed(() => nameRows.value.filter(
+  (r) => r.include && r.codeEdit.trim()
+    && r.codeEdit.trim().toUpperCase() !== (r.code || '').toUpperCase(),
+).length)
+
+async function runNameParse() {
+  const names = nameInput.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  if (!names.length) { toast(t('maint.importParseRequired'), 'err'); return }
+  nameParsing.value = true
+  try {
+    const r = await parsePreview(names)
+    nameRows.value = (r.items || []).map((it) => ({
+      ...it,
+      codeEdit: it.code || '',
+      include: !!it.matched || !!it.code,
+    }))
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    nameParsing.value = false
+  }
+}
+
+async function importNameRows() {
+  const codes = namePicked.value.map((r) => r.codeEdit.trim()).filter(Boolean)
+  if (!codes.length) { toast(t('maint.importParseEmpty'), 'err'); return }
+  nameImporting.value = true
+  try {
+    const r = await importText(codes.join('\n'), scrape.value)
+    toast(t('maint.importParseDone', { n: r.added.length, m: r.existed.length }), 'ok')
+  } catch (e) {
+    toast(t('maint.importFailed') + e.message, 'err')
+  } finally {
+    nameImporting.value = false
+  }
+}
 
 async function run() {
   if (!text.value.trim() || busy.value) return
@@ -114,6 +173,47 @@ onBeforeUnmount(stopProbeTimer)
 
 <template>
   <div>
+    <h4 class="sub-title">{{ $t('maint.importParseTitle') }}</h4>
+    <p class="hint">{{ $t('maint.importParseDesc') }}</p>
+    <textarea
+      v-model="nameInput" class="import-area" rows="5"
+      :placeholder="$t('maint.importParsePlaceholder')"
+    ></textarea>
+    <div class="actions">
+      <button class="btn" :disabled="nameParsing || !nameInput.trim()" @click="runNameParse">
+        {{ nameParsing ? '…' : $t('maint.importParseBtn') }}
+      </button>
+      <span v-if="nameRows.length" class="muted">
+        {{ $t('maint.importParseStat', { ok: namePicked.length, n: nameRows.length }) }}
+        <template v-if="fixedCount"> · {{ $t('maint.importParseFixed', { n: fixedCount }) }}</template>
+      </span>
+      <span class="spacer"></span>
+      <button class="btn primary" :disabled="nameImporting || !namePicked.length" @click="importNameRows">
+        {{ nameImporting ? '…' : $t('maint.importParseImport') }}
+      </button>
+    </div>
+
+    <div v-if="nameRows.length" class="parse-list">
+      <div v-for="(r, i) in nameRows" :key="'n' + i" class="parse-row" :class="{ bad: !r.matched }">
+        <input v-model="r.include" type="checkbox" />
+        <div class="parse-main">
+          <div class="parse-name" :title="r.input">{{ r.input }}</div>
+          <div class="parse-meta">
+            <span class="tag" :class="r.confidence >= 90 ? 'ok' : r.confidence >= 70 ? 'warn' : 'err'">
+              {{ $t('maint.importParseConfidence', { n: r.confidence }) }}
+            </span>
+            <span class="muted">{{ r.evidence }}</span>
+          </div>
+          <div v-if="flagList(r).length" class="parse-flags">
+            <span v-for="f in flagList(r)" :key="f" class="tag">{{ f }}</span>
+          </div>
+        </div>
+        <input v-model="r.codeEdit" class="inp parse-code" :placeholder="$t('maint.importParseCodePh')" />
+      </div>
+    </div>
+
+    <hr class="sep" />
+
     <p class="hint">{{ $t('maint.importDesc') }}</p>
     <textarea
       v-model="text" class="import-area" rows="10"
@@ -257,4 +357,28 @@ onBeforeUnmount(stopProbeTimer)
 .tbl th, .tbl td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border, #2a3140); }
 .tbl th { opacity: .55; font-weight: 500; }
 .probe { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+/* 文件名解析诊断：左侧原始文件名 + 证据，右侧可编辑番号 */
+.parse-list {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 320px; overflow: auto; margin-top: 8px;
+  padding: 6px; border: 1px solid var(--border, #2a3140); border-radius: 8px;
+}
+.parse-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 6px 8px; border-radius: 6px;
+  background: var(--bg-hover, #222a36);
+}
+.parse-row.bad { opacity: .82; }
+.parse-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.parse-name {
+  font-size: 12px; color: var(--fg, #e8eaf0);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.parse-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; }
+.parse-flags { display: flex; flex-wrap: wrap; gap: 4px; }
+.parse-code {
+  flex: none; width: 140px; padding: 5px 8px; font-family: ui-monospace, Consolas, monospace;
+  background: var(--bg-card, #161a22); color: var(--fg, #e8eaf0);
+  border: 1px solid var(--border, #2a3140); border-radius: 6px;
+}
 </style>

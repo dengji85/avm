@@ -241,6 +241,7 @@ def get_tag_items(conn: sqlite3.Connection, movie_id: int,
     rows = query_all(
         conn,
         "SELECT t.id, t.name, t.kind, t.color, t.text_color, t.style, t.hidden, "
+        "       t.description, t.group_name, "
         "       mt.origin, mt.origins, mt.confidence, mt.evidence, mt.locked, mt.suppressed "
         "FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id "
         "WHERE mt.movie_id = ?" + where + " ORDER BY t.name",
@@ -814,7 +815,12 @@ def _build_where(params: Dict[str, Any]) -> Tuple[str, List[Any]]:
         ("tag", ("tag", "tags")),
     ):
         value = next((params.get(k) for k in keys if params.get(k)), None)
-        sub = _multi_clause(kind, value, op, args)
+        if kind == "tag":
+            include_children = str(params.get("tag_include_children", "1")).lower() \
+                not in ("0", "false", "no", "off")
+            sub = _tag_clause(value, op, args, include_children)
+        else:
+            sub = _multi_clause(kind, value, op, args)
         if sub:
             clauses.append(sub)
 
@@ -987,6 +993,37 @@ def _multi_clause(kind: str, value: Any, op: str, args: List[Any]) -> Optional[s
             f" WHERE x.movie_id = m.id{hidden} AND y.name = ?)"
         )
         args.append(n)
+    return "(" + op.join(subs) + ")"
+
+
+def _tag_clause(value: Any, op: str, args: List[Any],
+                include_children: bool = True) -> Optional[str]:
+    """标签筛选：默认父标签包含所有后代（最多 3 层）。
+
+    标签量小，直接用相关子查询展开，避免为了一个筛选条件额外建闭包表。
+    """
+    names = _split_multi(value)
+    if not names:
+        return None
+    subs: List[str] = []
+    for name in names:
+        if include_children:
+            subs.append(
+                "EXISTS(SELECT 1 FROM movie_tag x JOIN tags y ON y.id = x.tag_id "
+                "WHERE x.movie_id = m.id AND COALESCE(x.suppressed, 0) = 0 AND ("
+                "y.name = ? "
+                "OR y.parent_id = (SELECT tp.id FROM tags tp WHERE tp.name = ?) "
+                "OR y.parent_id IN (SELECT tc.id FROM tags tc WHERE tc.parent_id = "
+                "(SELECT tp2.id FROM tags tp2 WHERE tp2.name = ?))))"
+            )
+            args.extend([name, name, name])
+        else:
+            subs.append(
+                "EXISTS(SELECT 1 FROM movie_tag x JOIN tags y ON y.id = x.tag_id "
+                "WHERE x.movie_id = m.id AND COALESCE(x.suppressed, 0) = 0 "
+                "AND y.name = ?)"
+            )
+            args.append(name)
     return "(" + op.join(subs) + ")"
 
 
@@ -1709,6 +1746,15 @@ def movie_detail(conn: sqlite3.Connection, movie_id: int) -> Optional[Dict[str, 
         row["tags_ai"] = parsed if isinstance(parsed, list) else []
     except Exception:
         row["tags_ai"] = []
+    # 字段锁：只回传「已锁定」的字段，前端直接按 key 判断
+    try:
+        locks = json.loads(row.get("field_locks") or "{}")
+        row["field_locks"] = (
+            {str(k): True for k, v in locks.items() if v}
+            if isinstance(locks, dict) else {}
+        )
+    except Exception:
+        row["field_locks"] = {}
     row["files"] = query_all(
         conn,
         "SELECT id, path, filename, ext, size, mtime, part, missing, strm_url, sub_tracks, "
@@ -1756,6 +1802,46 @@ _EDITABLE = {
     "rating", "favorite", "watched", "watchlist", "note", "code", "subtitle", "uncensored",
     "leak", "hd4k", "vr",
 }
+
+#: 可被字段锁保护、刮削不得覆盖的字段。与刮削 apply_metadata 的写入口径一致。
+FIELD_LOCKABLE = (
+    "title", "original_title", "plot", "release_date", "director", "runtime",
+    "rating", "studio", "publisher", "series", "actresses", "genres", "tags",
+    "cover", "fanart",
+)
+
+
+def get_field_locks(conn: sqlite3.Connection, movie_id: int) -> Dict[str, bool]:
+    """读取某部影片的字段锁（只返回值为真的键）。"""
+    row = query_one(conn, "SELECT field_locks FROM movies WHERE id = ?", (movie_id,))
+    if not row:
+        return {}
+    try:
+        data = json.loads(row.get("field_locks") or "{}")
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): True for k, v in data.items() if v and str(k) in FIELD_LOCKABLE}
+
+
+def set_field_locks(conn: sqlite3.Connection, movie_id: int,
+                    patch: Dict[str, Any]) -> Dict[str, bool]:
+    """合并更新字段锁（patch 里 false/空值表示解锁），返回更新后的锁。"""
+    locks = dict(get_field_locks(conn, movie_id))
+    for key, value in (patch or {}).items():
+        key = str(key)
+        if key not in FIELD_LOCKABLE:
+            continue
+        if value:
+            locks[key] = True
+        else:
+            locks.pop(key, None)
+    conn.execute(
+        "UPDATE movies SET field_locks = ?, updated_at = datetime('now','localtime') WHERE id = ?",
+        (json.dumps(locks, ensure_ascii=False), movie_id),
+    )
+    return locks
 
 
 def update_movie(conn: sqlite3.Connection, movie_id: int, payload: Dict[str, Any],
@@ -2498,10 +2584,16 @@ def facets(conn: sqlite3.Connection, limit: int = 300) -> Dict[str, Any]:
             "JOIN series se ON se.id = m.series_id GROUP BY se.id "
             "ORDER BY count DESC, se.name LIMIT ?"),
         "tags": top(
-            "SELECT t.name, COUNT(*) AS count FROM movie_tag mt "
-            "JOIN tags t ON t.id = mt.tag_id WHERE COALESCE(mt.suppressed, 0) = 0 "
-            "AND COALESCE(t.hidden, 0) = 0 "
-            "GROUP BY t.id ORDER BY count DESC, t.name LIMIT ?"),
+            "SELECT * FROM ("
+            "  SELECT t.id AS id, t.name, COALESCE(t.parent_id, 0) AS parent_id, "
+            "    (SELECT COUNT(DISTINCT mt.movie_id) FROM movie_tag mt "
+            "       JOIN tags x ON x.id = mt.tag_id "
+            "      WHERE COALESCE(mt.suppressed, 0) = 0 AND COALESCE(x.hidden, 0) = 0 "
+            "        AND (x.id = t.id OR x.parent_id = t.id "
+            "             OR x.parent_id IN (SELECT tc.id FROM tags tc WHERE tc.parent_id = t.id))"
+            "    ) AS count "
+            "  FROM tags t WHERE COALESCE(t.hidden, 0) = 0"
+            ") WHERE count > 0 ORDER BY count DESC, name LIMIT ?"),
         "years": query_all(
             conn,
             "SELECT year AS name, year, COUNT(*) AS count FROM movies WHERE year IS NOT NULL "
@@ -4126,7 +4218,8 @@ def list_tags(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     rows = conn.execute(
         "SELECT t.id AS id, t.name AS name, t.source AS source, t.kind AS kind, "
         "       t.color AS color, t.text_color AS text_color, t.style AS style, "
-        "       t.description AS description, t.hidden AS hidden, "
+        "       t.description AS description, t.group_name AS group_name, "
+        "       t.parent_id AS parent_id, COALESCE(t.sort, 0) AS sort, t.hidden AS hidden, "
         "       COUNT(mt.movie_id) AS count "
         "FROM tags t LEFT JOIN movie_tag mt ON mt.tag_id = t.id "
         "  AND COALESCE(mt.suppressed, 0) = 0 "
@@ -4136,7 +4229,10 @@ def list_tags(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
         "id": r["id"], "name": r["name"], "source": r["source"] or "",
         "kind": r["kind"] or "", "color": r["color"] or "",
         "text_color": r["text_color"] or "", "style": r["style"] or "",
-        "description": r["description"] or "", "hidden": int(r["hidden"] or 0),
+        "description": r["description"] or "", "group_name": r["group_name"] or "",
+        "parent_id": int(r["parent_id"]) if r["parent_id"] else 0,
+        "sort": int(r["sort"] or 0),
+        "hidden": int(r["hidden"] or 0),
         "count": r["count"],
     } for r in rows]
 
@@ -4181,10 +4277,22 @@ def tag_review(conn: sqlite3.Connection) -> Dict[str, Any]:
     aliases = [x for x in visible
                if x["kind"] in ("topic", "") and _looks_alias(x["name"])]
     unclassified = [x for x in visible if not x["kind"]]
+    no_description = [x for x in visible if not str(x.get("description") or "").strip()]
+    no_group = [x for x in visible if not str(x.get("group_name") or "").strip()]
+    last_merge = query_one(
+        conn, "SELECT id, created_at, summary FROM tag_merge_log ORDER BY id DESC LIMIT 1")
+    if last_merge:
+        try:
+            last_merge["summary"] = json.loads(last_merge.get("summary") or "{}")
+        except (TypeError, ValueError):
+            last_merge["summary"] = {}
     return {
         "duplicates": duplicates,
         "aliases": aliases,
         "unclassified": unclassified,
+        "no_description": no_description,
+        "no_group": no_group,
+        "last_merge": last_merge,
         "hidden": len(items) - len(visible),
     }
 
@@ -4205,6 +4313,83 @@ def set_tags_hidden(conn: sqlite3.Connection, ids: Iterable[Any],
         f"UPDATE tags SET hidden=? WHERE id IN ({marks})",
         [1 if hidden else 0, *clean])
     return {"ok": True, "updated": cur.rowcount}
+
+
+_TAG_MERGE_KEEP = 20
+
+
+def _tag_snapshot(conn: sqlite3.Connection, ids: List[int]) -> Dict[str, Any]:
+    """合并前快照：涉及标签（含直接子标签）的整行 + 影片关联。"""
+    clean = sorted({int(i) for i in ids if i})
+    if not clean:
+        return {"tags": [], "links": []}
+    marks = ",".join("?" * len(clean))
+    # 合并会把这些标签的直接子标签挂到目标下，撤销时必须一并还原
+    tags = [dict(r) for r in conn.execute(
+        f"SELECT * FROM tags WHERE id IN ({marks}) OR parent_id IN ({marks})",
+        [*clean, *clean])]
+    all_ids = sorted({int(t["id"]) for t in tags})
+    if not all_ids:
+        return {"tags": [], "links": []}
+    all_marks = ",".join("?" * len(all_ids))
+    links = [dict(r) for r in conn.execute(
+        f"SELECT * FROM movie_tag WHERE tag_id IN ({all_marks})", all_ids)]
+    return {"tags": tags, "links": links}
+
+
+def _restore_tag_snapshot(conn: sqlite3.Connection, snapshot: Dict[str, Any]) -> Dict[str, int]:
+    """把快照原样写回：先清理这些标签的当前状态，再恢复标签行与关联。"""
+    tags = snapshot.get("tags") or []
+    links = snapshot.get("links") or []
+    ids = sorted({int(t["id"]) for t in tags if t.get("id")})
+    if not ids:
+        return {"tags": 0, "links": 0}
+    marks = ",".join("?" * len(ids))
+    conn.execute(f"DELETE FROM movie_tag WHERE tag_id IN ({marks})", ids)
+    conn.execute(f"DELETE FROM tags WHERE id IN ({marks})", ids)
+
+    tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(tags)").fetchall()}
+    link_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_tag)").fetchall()}
+    for row in tags:
+        cols = [c for c in row.keys() if c in tag_cols]
+        if not cols:
+            continue
+        conn.execute(
+            f"INSERT INTO tags({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+            [row[c] for c in cols])
+    for row in links:
+        cols = [c for c in row.keys() if c in link_cols]
+        if not cols:
+            continue
+        conn.execute(
+            f"INSERT INTO movie_tag({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+            [row[c] for c in cols])
+    return {"tags": len(tags), "links": len(links)}
+
+
+def undo_tag_merge(conn: sqlite3.Connection, log_id: Any = 0) -> Dict[str, Any]:
+    """撤销最近一次（或指定）标签合并：恢复标签行与影片关联。"""
+    try:
+        lid = int(log_id or 0)
+    except (TypeError, ValueError):
+        lid = 0
+    if lid:
+        row = query_one(conn, "SELECT * FROM tag_merge_log WHERE id=?", (lid,))
+    else:
+        row = query_one(conn, "SELECT * FROM tag_merge_log ORDER BY id DESC LIMIT 1")
+    if not row:
+        return {"ok": False, "reason": "没有可撤销的合并记录"}
+    try:
+        snapshot = json.loads(row.get("snapshot") or "{}")
+        summary = json.loads(row.get("summary") or "{}")
+    except (TypeError, ValueError):
+        raise ValueError("合并快照已损坏，无法撤销")
+    try:
+        restored = _restore_tag_snapshot(conn, snapshot)
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("撤销失败：标签名已被其他标签占用（%s）" % exc)
+    conn.execute("DELETE FROM tag_merge_log WHERE id=?", (row["id"],))
+    return {"ok": True, "restored": restored, "summary": summary, "log_id": row["id"]}
 
 
 def merge_tags(conn: sqlite3.Connection, source_ids: Iterable[Any],
@@ -4228,11 +4413,17 @@ def merge_tags(conn: sqlite3.Connection, source_ids: Iterable[Any],
     if not sources:
         return {"ok": True, "merged": 0, "relations": 0}
 
+    # 快照必须在任何改动之前：撤销时按这份快照原样恢复标签行与影片关联
+    snapshot = _tag_snapshot(conn, [target_id, *sources])
+    target_name = str(target["name"] or "")
+    source_names: List[str] = []
+
     relations = 0
     for sid in sources:
         src = conn.execute("SELECT * FROM tags WHERE id=?", (sid,)).fetchone()
         if not src:
             continue
+        source_names.append(str(src["name"] or ""))
         rows = conn.execute(
             "SELECT movie_id, origin, origins, confidence, evidence, locked, suppressed "
             "FROM movie_tag WHERE tag_id=?", (sid,)).fetchall()
@@ -4278,13 +4469,27 @@ def merge_tags(conn: sqlite3.Connection, source_ids: Iterable[Any],
         if not target["description"] and src["description"]:
             fields.append("description=?")
             values.append(src["description"])
+        if not target["group_name"] and src["group_name"]:
+            fields.append("group_name=?")
+            values.append(src["group_name"])
         if fields:
             conn.execute(f"UPDATE tags SET {', '.join(fields)} WHERE id=?",
                          [*values, target_id])
             target = conn.execute("SELECT * FROM tags WHERE id=?", (target_id,)).fetchone()
+        _move_tag_children(conn, sid, target_id)
         conn.execute("DELETE FROM movie_tag WHERE tag_id=?", (sid,))
         conn.execute("DELETE FROM tags WHERE id=?", (sid,))
-    return {"ok": True, "merged": len(sources), "relations": relations}
+    summary = {"target": target_name, "sources": source_names, "relations": relations}
+    cur = conn.execute(
+        "INSERT INTO tag_merge_log(summary, snapshot) VALUES(?, ?)",
+        (json.dumps(summary, ensure_ascii=False), json.dumps(snapshot, ensure_ascii=False)))
+    log_id = int(cur.lastrowid or 0)
+    # 只保留最近 N 次，避免快照无限增长
+    conn.execute(
+        "DELETE FROM tag_merge_log WHERE id NOT IN "
+        "(SELECT id FROM tag_merge_log ORDER BY id DESC LIMIT ?)",
+        (_TAG_MERGE_KEEP,))
+    return {"ok": True, "merged": len(sources), "relations": relations, "log_id": log_id}
 
 
 def promote_ai_tags(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any]) -> Dict[str, Any]:
@@ -4305,6 +4510,163 @@ def promote_ai_tags(conn: sqlite3.Connection, movie_id: int, names: Iterable[Any
     conn.execute("UPDATE movies SET tags_ai = ? WHERE id = ?",
                  (json.dumps(left, ensure_ascii=False), movie_id))
     return {"promoted": promoted, "tags_ai": left}
+
+
+def _ai_pending_names(conn: sqlite3.Connection, movie_id: int) -> List[str]:
+    row = conn.execute("SELECT tags_ai FROM movies WHERE id=?", (movie_id,)).fetchone()
+    if not row:
+        return []
+    try:
+        data = json.loads(row["tags_ai"] or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(x).strip() for x in data if str(x).strip()] if isinstance(data, list) else []
+
+
+def ai_tag_pending(conn: sqlite3.Connection, limit: int = 100,
+                   offset: int = 0) -> Dict[str, Any]:
+    """AI 待审阅标签：只返回有 tags_ai 的影片，附已有 / 被忽略 / 锁定标签。"""
+    limit = max(1, min(300, int(limit or 100)))
+    offset = max(0, int(offset or 0))
+    total = int(scalar(
+        conn, "SELECT COUNT(*) FROM movies WHERE COALESCE(TRIM(tags_ai), '') NOT IN ('', '[]')"))
+    rows = query_all(
+        conn,
+        "SELECT id, code, title, cover, tags_ai FROM movies "
+        "WHERE COALESCE(TRIM(tags_ai), '') NOT IN ('', '[]') "
+        "ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+        (limit, offset))
+    for row in rows:
+        row["tags_ai"] = _ai_pending_names(conn, int(row["id"]))
+        items = get_tag_items(conn, int(row["id"]), include_suppressed=True)
+        row["existing"] = [x["name"] for x in items if not int(x.get("suppressed") or 0)]
+        row["suppressed"] = [x["name"] for x in items if int(x.get("suppressed") or 0)]
+        row["locked"] = [x["name"] for x in items if int(x.get("locked") or 0)]
+    return {"items": rows, "total": total}
+
+
+def reject_ai_tags(conn: sqlite3.Connection, movie_id: int,
+                   names: Iterable[Any]) -> Dict[str, Any]:
+    """从待审阅区移除指定建议（不创建正式标签）。"""
+    drop = {norm_name(x) for x in names or [] if norm_name(x)}
+    current = _ai_pending_names(conn, movie_id)
+    left = [x for x in current if x not in drop]
+    conn.execute("UPDATE movies SET tags_ai=? WHERE id=?",
+                 (json.dumps(left, ensure_ascii=False), movie_id))
+    return {"ok": True, "tags_ai": left}
+
+
+def promote_ai_tags_batch(conn: sqlite3.Connection, items: Iterable[Dict[str, Any]],
+                          op_id: str) -> Dict[str, Any]:
+    """批量 AI 标签转正：记录每条标签的创建状态，供之后精确撤销。"""
+    promoted = 0
+    for item in items or []:
+        try:
+            mid = int(item.get("movie_id"))
+        except (TypeError, ValueError):
+            continue
+        names: List[str] = []
+        for raw in item.get("names") or []:
+            name = norm_name(raw)
+            if name and name not in names:
+                names.append(name)
+        if not names:
+            continue
+        before = _ai_pending_names(conn, mid)
+        done: List[str] = []
+        for name in names:
+            rel = conn.execute(
+                "SELECT mt.suppressed FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id "
+                "WHERE mt.movie_id=? AND t.name=?", (mid, name)).fetchone()
+            if rel and int(rel["suppressed"] or 0):
+                continue  # 用户明确忽略过的标签，自动流程不得加回
+            row = conn.execute("SELECT id FROM tags WHERE name=?", (name,)).fetchone()
+            created = 0 if row else 1
+            tag_id = int(row["id"]) if row else int(get_or_create(conn, "tags", name, source="ai"))
+            # 已有正式关联时不再叠加 ai 来源：AI 建议只负责「转正」，不污染人工/刮削来源
+            linked = conn.execute(
+                "SELECT 1 FROM movie_tag WHERE movie_id=? AND tag_id=?", (mid, tag_id)).fetchone()
+            if not linked:
+                set_tag_links(conn, mid, [name], origin="ai", replace_origin=False)
+            conn.execute(
+                "INSERT INTO ai_tag_promotions(op_id, movie_id, tag_id, tag_name, "
+                "created_tag, previous_tags_ai) VALUES(?,?,?,?,?,?)",
+                (op_id, mid, tag_id, name, created,
+                 json.dumps(before, ensure_ascii=False)))
+            done.append(name)
+            promoted += 1
+        if done:
+            left = [x for x in before if x not in done]
+            conn.execute("UPDATE movies SET tags_ai=? WHERE id=?",
+                         (json.dumps(left, ensure_ascii=False), mid))
+    conn.execute(
+        "DELETE FROM ai_tag_promotions WHERE op_id NOT IN "
+        "(SELECT op_id FROM ai_tag_promotions GROUP BY op_id ORDER BY MAX(id) DESC LIMIT 20)")
+    return {"ok": True, "promoted": promoted, "op_id": op_id}
+
+
+def undo_ai_tag_promotions(conn: sqlite3.Connection, op_id: str = "") -> Dict[str, Any]:
+    """撤销一次 AI 标签转正：只移除 ai 来源，保留人工/刮削关联。"""
+    op_id = str(op_id or "").strip()
+    if not op_id:
+        row = query_one(conn, "SELECT op_id FROM ai_tag_promotions ORDER BY id DESC LIMIT 1")
+        op_id = str(row["op_id"]) if row else ""
+    if not op_id:
+        return {"ok": False, "reason": "没有可撤销的 AI 标签转正记录"}
+    rows = query_all(
+        conn, "SELECT * FROM ai_tag_promotions WHERE op_id=? ORDER BY id", (op_id,))
+    if not rows:
+        return {"ok": False, "reason": "没有可撤销的 AI 标签转正记录"}
+    removed = 0
+    tags_deleted = 0
+    seen_prev: Dict[int, List[str]] = {}
+    for r in rows:
+        mid = int(r["movie_id"])
+        tid = int(r["tag_id"])
+        rel = conn.execute(
+            "SELECT origin, origins, confidence, evidence, locked, suppressed "
+            "FROM movie_tag WHERE movie_id=? AND tag_id=?", (mid, tid)).fetchone()
+        if rel:
+            origins = _parse_tag_origins(
+                rel["origins"], rel["origin"], rel["confidence"], rel["evidence"])
+            origins.pop("ai", None)
+            if origins:
+                best = _strongest_origin(origins)
+                conn.execute(
+                    "UPDATE movie_tag SET origin=?, origins=?, confidence=?, evidence=?, "
+                    "updated_at=datetime('now','localtime') WHERE movie_id=? AND tag_id=?",
+                    (best["o"], _dump_origins(origins), int(best.get("c") or 0),
+                     str(best.get("e") or ""), mid, tid))
+            else:
+                conn.execute("DELETE FROM movie_tag WHERE movie_id=? AND tag_id=?", (mid, tid))
+                removed += 1
+        if int(r["created_tag"] or 0):
+            left = conn.execute(
+                "SELECT COUNT(*) FROM movie_tag WHERE tag_id=?", (tid,)).fetchone()[0]
+            src = conn.execute("SELECT source FROM tags WHERE id=?", (tid,)).fetchone()
+            if int(left or 0) == 0 and src and str(src["source"] or "") == "ai":
+                conn.execute("DELETE FROM tags WHERE id=?", (tid,))
+                tags_deleted += 1
+        try:
+            prev = json.loads(r["previous_tags_ai"] or "[]")
+        except (TypeError, ValueError):
+            prev = []
+        if isinstance(prev, list):
+            seen_prev[mid] = [str(x) for x in prev if str(x).strip()]
+    # 恢复待审阅建议：当前为空则原样恢复；用户后来又生成了建议则只合并未转正的旧名字
+    for mid, prev in seen_prev.items():
+        current = _ai_pending_names(conn, mid)
+        if not current:
+            merged = prev
+        else:
+            formal = {row["name"] for row in conn.execute(
+                "SELECT t.name FROM movie_tag mt JOIN tags t ON t.id = mt.tag_id "
+                "WHERE mt.movie_id=?", (mid,))}
+            merged = current + [x for x in prev if x not in formal and x not in current]
+        conn.execute("UPDATE movies SET tags_ai=? WHERE id=?",
+                     (json.dumps(merged, ensure_ascii=False), mid))
+    conn.execute("DELETE FROM ai_tag_promotions WHERE op_id=?", (op_id,))
+    return {"ok": True, "op_id": op_id, "removed": removed, "tags_deleted": tags_deleted}
 
 
 def cleanup_tags_by_source(conn: sqlite3.Connection, source: str) -> Dict[str, Any]:
@@ -4343,11 +4705,71 @@ def rename_tag(conn: sqlite3.Connection, old_name: str, new_name: str) -> Dict[s
             "AND movie_id NOT IN (SELECT movie_id FROM movie_tag WHERE tag_id=?)",
             (new_id, old_id, new_id),
         )
+        _move_tag_children(conn, old_id, new_id)
         conn.execute("DELETE FROM movie_tag WHERE tag_id=?", (old_id,))
         conn.execute("DELETE FROM tags WHERE id=?", (old_id,))
         return {"ok": True, "merged": True, "into": new_name}
     conn.execute("UPDATE tags SET name=? WHERE id=?", (new_name, old_id))
     return {"ok": True, "merged": False}
+
+
+_MAX_TAG_DEPTH = 2  # 顶层 0 + 两级子标签 = 最多 3 层
+
+
+def _tag_ancestors(conn: sqlite3.Connection, tag_id: int) -> List[int]:
+    """沿父链上溯，返回祖先 id 列表（最近的在最前）。"""
+    out: List[int] = []
+    seen = set()
+    cur = int(tag_id)
+    while cur and cur not in seen and len(out) < 20:
+        seen.add(cur)
+        row = conn.execute("SELECT parent_id FROM tags WHERE id=?", (cur,)).fetchone()
+        if not row:
+            break
+        cur = int(row["parent_id"] or 0)
+        if cur:
+            out.append(cur)
+    return out
+
+
+def _tag_depth(conn: sqlite3.Connection, tag_id: int) -> int:
+    """标签深度：顶层为 0。"""
+    return len(_tag_ancestors(conn, tag_id))
+
+
+def _clean_parent_id(conn: sqlite3.Connection, tag_id: int, value: Any) -> Optional[int]:
+    """校验并返回合法父标签 id：不能自指、不能成环、层级不超过 3 层。"""
+    try:
+        pid = int(value or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if not pid:
+        return None
+    if pid == int(tag_id):
+        raise ValueError("不能把标签设为自己的父标签")
+    if not conn.execute("SELECT 1 FROM tags WHERE id=?", (pid,)).fetchone():
+        raise ValueError("父标签不存在")
+    if _tag_depth(conn, pid) + 1 > _MAX_TAG_DEPTH:
+        raise ValueError("标签层级最多 3 层")
+    if int(tag_id) in _tag_ancestors(conn, pid):
+        raise ValueError("不能把标签移动到自己的子标签下")
+    return pid
+
+
+def _move_tag_children(conn: sqlite3.Connection, old_id: int,
+                       new_id: Optional[int]) -> None:
+    """父标签被合并 / 删除时处理其子标签：能挂到新父级就挂，否则提升为顶层。"""
+    children = conn.execute(
+        "SELECT id FROM tags WHERE parent_id=?", (old_id,)).fetchall()
+    for row in children:
+        cid = int(row["id"])
+        target = None
+        if new_id and cid != new_id:
+            try:
+                target = _clean_parent_id(conn, cid, new_id)
+            except ValueError:
+                target = None
+        conn.execute("UPDATE tags SET parent_id=? WHERE id=?", (target, cid))
 
 
 def delete_tag(conn: sqlite3.Connection, name: str) -> Dict[str, Any]:
@@ -4359,6 +4781,7 @@ def delete_tag(conn: sqlite3.Connection, name: str) -> Dict[str, Any]:
     if not row:
         raise ValueError("标签不存在")
     tid = row["id"]
+    conn.execute("UPDATE tags SET parent_id=NULL WHERE parent_id=?", (tid,))
     conn.execute("DELETE FROM movie_tag WHERE tag_id=?", (tid,))
     conn.execute("DELETE FROM tags WHERE id=?", (tid,))
     return {"ok": True}
@@ -4402,6 +4825,13 @@ def update_tag(conn: sqlite3.Connection, tag_id: int,
     if "description" in patch:
         fields.append("description=?")
         values.append(str(patch.get("description") or "").strip()[:200])
+    if "group_name" in patch:
+        # 用户自定义分组：只是展示与筛选维度，不参与 kind 分类语义
+        fields.append("group_name=?")
+        values.append(str(patch.get("group_name") or "").strip()[:40])
+    if "parent_id" in patch:
+        fields.append("parent_id=?")
+        values.append(_clean_parent_id(conn, tag_id, patch.get("parent_id")))
     if "hidden" in patch:
         fields.append("hidden=?")
         values.append(1 if patch.get("hidden") else 0)

@@ -4,7 +4,7 @@ import { state, openExtInstall } from '../state.js'
 import {
   getMovie, updateMovie, deleteMovie, toggleFlag, playMovie,
   exportNfo, getPreviews, getSimilar, coverUrl, coverThumbUrl, fanartUrl, uploadCover, clearCover,
-  extractCover,
+  extractCover, scrapePreview, scrapeApply, movieVersions,
   listTags, aiPromoteTags, setMovieTagState,
   dlnaDevices, dlnaAddDevice, dlnaCast, dlnaStop,
   getActress, avatarUrl, getConfig, scanMovieSubtitles, extStatus,
@@ -39,6 +39,7 @@ const loading = ref(false)
 const tab = ref('preview')
 const playing = ref(false)
 const previews = ref([])
+const pvLoading = ref(false)
 /* 精彩时刻：只列出与删除，不做表格编辑（新增在播放器里点一下就行） */
 const markers = ref([])
 
@@ -132,6 +133,16 @@ async function doSubscribe() {
 const similar = ref([])
 const pendingAutoplay = ref(false)
 const localFiles = computed(() => (mv.value?.files || []).filter((f) => f.kind !== 'online'))
+const versions = ref(null)
+const VERSION_LABEL_KEYS = {
+  original: 'maint.versionOriginal', ltx: 'maint.versionLtx',
+  subtitle: 'maint.versionSubtitle', uncensored: 'maint.versionUncensored',
+  leak: 'maint.versionLeak', '4k': 'maint.version4k', vr: 'maint.versionVr',
+}
+function versionLabel(k) { return t(VERSION_LABEL_KEYS[k] || k) }
+function versionOf(f) {
+  return ((versions.value && versions.value.files) || []).find((x) => x.id === f.id) || f
+}
 const hasPlayable = computed(() => {
   if (!mv.value) return false
   const local = localFiles.value.some(f => !f.missing)
@@ -728,6 +739,7 @@ async function load() {
   editing.value = false
   adSheetOpen.value = false
   tagMenuId.value = 0
+  versions.value = null
   loadAd()
   try {
     const m = await getMovie(id.value)
@@ -740,6 +752,10 @@ async function load() {
     }
     mv.value = m
     loadMarkers()
+    // 多文件时才查版本对比：单文件不需要多一次请求
+    if ((m?.files || []).filter((f) => f.kind !== 'online').length > 1) {
+      movieVersions(id.value).then((r) => { versions.value = r }).catch(() => { versions.value = null })
+    }
     // 封面 / 海报 URL 上的 ?t= 是版本号，换了图必须一起换，否则浏览器对同一个
     // URL 直接用缓存，刮削拿到的新封面看起来「没变」。
     bust.value = Date.now()
@@ -822,6 +838,83 @@ async function doScrape(force = false) {
     await runScrape({ ids: [id.value], overwrite: force, force_cover: force })
     toast(t('common.scrapeQueued'), 'ok')
   } catch (e) { toast(e.message, 'err') }
+}
+
+/* ---------- 刮削预览 + 字段锁 ----------
+   刮削不再只能「点了等结果」：先抓一遍但不写库，把每个字段当前值 / 新值 / 来源
+   列出来，用户逐项决定应用还是保留。确认过没问题的字段可以锁定，之后的单部、
+   批量、强制刮削都不会再覆盖它。 */
+const previewOpen = ref(false)
+const previewLoading = ref(false)
+const previewApplying = ref(false)
+const previewData = ref(null)
+const previewDecisions = reactive({})
+const previewLocks = reactive({})
+const PREVIEW_LABEL_KEYS = {
+  title: 'detail.pfTitle', original_title: 'detail.pfOriginalTitle',
+  plot: 'detail.pfPlot', release_date: 'detail.pfRelease', director: 'detail.pfDirector',
+  runtime: 'detail.pfRuntime', rating: 'detail.pfRating', studio: 'detail.pfStudio',
+  publisher: 'detail.pfPublisher', series: 'detail.pfSeries', actresses: 'detail.pfActresses',
+  genres: 'detail.pfGenres', tags: 'detail.pfTags', cover: 'detail.pfCover',
+  fanart: 'detail.pfFanart',
+}
+function previewFieldLabel(f) {
+  return t(PREVIEW_LABEL_KEYS[f.field] || 'detail.pfUnknown')
+}
+function previewValueText(v, kind) {
+  if (kind === 'list') return (Array.isArray(v) ? v : []).join('、')
+  return v === '' || v == null ? '—' : String(v)
+}
+function resetPreview() {
+  Object.keys(previewDecisions).forEach((k) => delete previewDecisions[k])
+  Object.keys(previewLocks).forEach((k) => delete previewLocks[k])
+  previewData.value = null
+}
+
+async function openScrapePreview() {
+  previewOpen.value = true
+  previewLoading.value = true
+  resetPreview()
+  try {
+    const r = await scrapePreview(id.value)
+    previewData.value = r
+    if (!r.ok) return
+    for (const f of r.fields || []) {
+      // 只有「确实会变」的字段默认勾选；已有封面默认保留，避免因为源图更糊被误换
+      previewDecisions[f.field] = f.changed && !f.locked
+        && !(f.kind === 'image' && f.current)
+      previewLocks[f.field] = !!f.locked
+    }
+  } catch (e) {
+    toast(e.message, 'err')
+    previewOpen.value = false
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+async function applyScrapePreview() {
+  if (!previewData.value || previewApplying.value) return
+  previewApplying.value = true
+  try {
+    const fields = {}
+    const locks = {}
+    for (const f of previewData.value.fields || []) {
+      fields[f.field] = previewDecisions[f.field] ? 'apply' : 'keep'
+      if (!!f.locked !== !!previewLocks[f.field]) locks[f.field] = !!previewLocks[f.field]
+    }
+    const r = await scrapeApply(id.value, {
+      token: previewData.value.token, fields, locks,
+    })
+    previewOpen.value = false
+    await reloadMeta()
+    toast(t('detail.previewApplied', { n: (r.changed || []).length }), 'ok')
+    window.dispatchEvent(new CustomEvent('avm-reload-view'))
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    previewApplying.value = false
+  }
 }
 
 /** 轻量刷新：只重新拉本片数据并合并，不重置标签页 / 不中断播放 / 不清预览图。
@@ -917,22 +1010,48 @@ async function loadSimilar() {
 
 /* ---------- 编辑 ---------- */
 function startEdit() {
+  // 标签只带人工添加的那些：刮削 / 文件名推导 / AI 标签由各自流程维护，
+  // 跟着本表单提交会被当成「人工」而永久保留，等于悄悄改了来源。
+  const tagItems = mv.value.tag_items || []
+  const manualTags = tagItems
+    .filter((tag) => {
+      const base = String(tag.origin || '').split(':')[0]
+      return base === 'manual' || tag.kind === 'custom'
+    })
+    .map((tag) => tag.name)
   draft.value = {
     title: mv.value.title || '',
     code: mv.value.code || '',
     release_date: fmtDate(mv.value.release_date),
     runtime: mv.value.runtime || '',
     director: mv.value.director || '',
+    studio: mv.value.studio || '',
+    publisher: mv.value.publisher || '',
+    series: mv.value.series || '',
+    actresses: (mv.value.actresses || []).join(', '),
+    genres: (mv.value.genres || []).join(', '),
+    // 没有 tag_items 的旧服务只能退回全量标签；有明细时不再把刮削标签带进来
+    tags: (tagItems.length ? manualTags : curTags()).join(', '),
     plot: mv.value.plot || '',
     note: mv.value.note || '',
   }
   editing.value = true
 }
 
+function splitList(value) {
+  return String(value || '')
+    .split(/[,，、;；\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 async function saveEdit() {
   try {
     const patch = { ...draft.value }
     if (patch.runtime !== '') patch.runtime = Number(patch.runtime) || 0
+    patch.actresses = splitList(patch.actresses)
+    patch.genres = splitList(patch.genres)
+    patch.tags = splitList(patch.tags)
     await updateMovie(id.value, patch)
     toast(t('detail.saved'), 'ok')
     editing.value = false
@@ -1005,6 +1124,7 @@ function tagTip(tag) {
     parts.push(t('detail.tagTipConfidence', { n: tag.confidence }))
   }
   if (tag.evidence) parts.push(t('detail.tagTipEvidence', { e: tag.evidence }))
+  if (tag.description) parts.push(tag.description)
   if (tag.locked) parts.push(t('detail.tagTipLocked'))
   return parts.join(' · ')
 }
@@ -1507,6 +1627,8 @@ onBeforeUnmount(() => {
                             :title="$t('detail.scrapeTip')">⟳ {{ $t('detail.scrape') }}</button>
                     <button class="btn ghost" @click="doScrape(true)" :disabled="loading"
                             :title="$t('detail.forceScrapeTip')">⇊ {{ $t('detail.forceScrape') }}</button>
+                    <button class="btn ghost" @click="openScrapePreview" :disabled="loading"
+                            :title="$t('detail.scrapePreviewTip')">◍ {{ $t('detail.scrapePreview') }}</button>
                     <button class="btn ghost" @click="doNfo"
                             :title="$t('detail.exportNfoTip')">⤓ {{ $t('detail.exportNfo') }}</button>
                     </div>
@@ -1537,6 +1659,80 @@ onBeforeUnmount(() => {
                           {{ $t('detail.castAdd') }}
                         </button>
                       </div>
+                    </div>
+                  </div>
+
+                  <!-- 刮削预览：抓取但不写库，逐字段选择应用 / 保留，并保存字段锁 -->
+                  <div v-if="previewOpen" class="cast-mask" @click.self="previewOpen = false">
+                    <div class="cast-box preview-box">
+                      <div class="cast-head">
+                        <b>{{ $t('detail.scrapePreview') }}</b>
+                        <button class="btn tiny ghost" @click="previewOpen = false">✕</button>
+                      </div>
+                      <p class="hint">{{ $t('detail.scrapePreviewDesc') }}</p>
+
+                      <div v-if="previewLoading" class="empty compact">
+                        <span class="spinner"></span>
+                        <div class="desc">{{ $t('detail.scrapePreviewLoading') }}</div>
+                      </div>
+
+                      <template v-else-if="previewData">
+                        <div v-if="previewData.providers && previewData.providers.length" class="pv-srcs">
+                          <span v-for="p in previewData.providers" :key="p.provider"
+                                class="pv-src" :class="'k-' + p.status" :title="p.reason">
+                            {{ p.provider }} · {{ p.status }}
+                          </span>
+                        </div>
+
+                        <p v-if="!previewData.ok" class="hint err">
+                          {{ previewData.reason || $t('detail.scrapePreviewMiss') }}
+                        </p>
+
+                        <template v-else>
+                          <div class="pv-fields">
+                            <div v-for="f in previewData.fields" :key="f.field" class="pv-field"
+                                 :class="{ changed: f.changed, locked: previewLocks[f.field] }">
+                              <div class="pv-field-head">
+                                <b>{{ previewFieldLabel(f) }}</b>
+                                <span class="pv-source">{{ f.source }}</span>
+                                <span class="spacer"></span>
+                                <button class="btn tiny ghost pv-lock" :class="{ on: previewLocks[f.field] }"
+                                        :title="$t('detail.pfLockTip')"
+                                        @click="previewLocks[f.field] = !previewLocks[f.field]">
+                                  {{ previewLocks[f.field] ? $t('detail.pfLocked') : $t('detail.pfLock') }}
+                                </button>
+                              </div>
+                              <div class="pv-vals">
+                                <span class="pv-cur">
+                                  {{ f.kind === 'image'
+                                    ? (f.current ? $t('detail.pfHasImage') : $t('detail.pfNoImage'))
+                                    : previewValueText(f.current, f.kind) }}
+                                </span>
+                                <span class="pv-arrow">→</span>
+                                <span class="pv-new">
+                                  {{ f.kind === 'image'
+                                    ? (f.proposed ? $t('detail.pfNewImage') : '—')
+                                    : previewValueText(f.proposed, f.kind) }}
+                                </span>
+                              </div>
+                              <img v-if="f.kind === 'image' && f.proposed" class="pv-img"
+                                   :src="f.proposed" alt="" loading="lazy" />
+                              <label class="pv-apply">
+                                <input type="checkbox" v-model="previewDecisions[f.field]"
+                                       :disabled="previewLocks[f.field]" />
+                                {{ $t('detail.pfApply') }}
+                              </label>
+                            </div>
+                          </div>
+                          <p class="hint">{{ $t('detail.pfLockHint') }}</p>
+                          <div class="hstack">
+                            <button class="btn primary" :disabled="previewApplying" @click="applyScrapePreview">
+                              {{ previewApplying ? '…' : $t('detail.pfApplyBtn') }}
+                            </button>
+                            <button class="btn ghost" @click="previewOpen = false">{{ $t('common.cancel') }}</button>
+                          </div>
+                        </template>
+                      </template>
                     </div>
                   </div>
                 </div>
@@ -1987,6 +2183,24 @@ onBeforeUnmount(() => {
                     <div class="field"><label>{{ $t('detail.fRuntime') }}</label><input v-model="draft.runtime" type="number" min="0" /></div>
                     <div class="field"><label>{{ $t('detail.fDirector') }}</label><input v-model="draft.director" /></div>
                   </div>
+                  <div class="two">
+                    <div class="field"><label>{{ $t('detail.fStudio') }}</label><input v-model="draft.studio" /></div>
+                    <div class="field"><label>{{ $t('detail.fPublisher') }}</label><input v-model="draft.publisher" /></div>
+                  </div>
+                  <div class="field"><label>{{ $t('detail.fSeries') }}</label><input v-model="draft.series" /></div>
+                  <div class="field">
+                    <label>{{ $t('detail.fActress') }}</label>
+                    <textarea v-model="draft.actresses" rows="2" :placeholder="$t('detail.multiValuePh')"></textarea>
+                  </div>
+                  <div class="field">
+                    <label>{{ $t('detail.fGenre') }}</label>
+                    <textarea v-model="draft.genres" rows="2" :placeholder="$t('detail.multiValuePh')"></textarea>
+                  </div>
+                  <div class="field">
+                    <label>{{ $t('detail.fTags') }}</label>
+                    <textarea v-model="draft.tags" rows="2" :placeholder="$t('detail.multiValuePh')"></textarea>
+                  </div>
+                  <p class="hint">{{ $t('detail.manualMetaHint') }}</p>
                   <div class="field"><label>{{ $t('detail.synopsis') }}</label><textarea v-model="draft.plot" rows="4"></textarea></div>
                   <div class="field"><label>{{ $t('detail.note') }}</label><textarea v-model="draft.note" rows="2"></textarea></div>
                   <div class="hstack">
@@ -2113,12 +2327,23 @@ onBeforeUnmount(() => {
 
               <!-- 文件 -->
               <template v-else-if="tab === 'files'">
+                <p v-if="versions && versions.has_original && localFiles.length > 1"
+                   class="hint version-warn">{{ $t('detail.versionOriginalWarning', { n: localFiles.length }) }}</p>
                 <table class="ftable">
-                  <thead><tr><th>{{ $t('detail.fileName') }}</th><th>{{ $t('detail.fileSize') }}</th><th>{{ $t('detail.fileStatus') }}</th></tr></thead>
+                  <thead><tr><th>{{ $t('detail.fileName') }}</th><th>{{ $t('detail.fileSize') }}</th><th>{{ $t('detail.version') }}</th><th>{{ $t('detail.fileStatus') }}</th></tr></thead>
                   <tbody>
                     <tr v-for="f in localFiles" :key="f.id">
                       <td class="fname" :title="f.path">{{ f.filename }}</td>
                       <td class="tabular">{{ fmtSize(f.size) }}</td>
+                      <td class="version-cell">
+                        <span v-for="lb in versionOf(f).labels || []" :key="lb" class="badge"
+                              :class="{ ok: lb === 'original', warn: ['ltx', 'uncensored', 'leak'].includes(lb) }">
+                          {{ versionLabel(lb) }}
+                        </span>
+                        <span v-if="versions && versions.recommended_file_id === f.id"
+                              class="badge ok">{{ $t('maint.recommendedKeep') }}</span>
+                        <span v-if="!(versionOf(f).labels || []).length" class="muted sm">—</span>
+                      </td>
                       <td><span class="badge" :class="f.missing ? 'err' : 'ok'">{{ f.missing ? $t('detail.fileMissing') : $t('detail.fileOk') }}</span></td>
                     </tr>
                   </tbody>
@@ -2458,9 +2683,11 @@ onBeforeUnmount(() => {
 .dd-extra > .dd-sec-t:first-child { margin-top: 4px; padding-top: 0; border-top: none; }
 /* 分区标题带操作入口（如「订阅相关」）：左标题右按钮 */
 .dd-sec-t.sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-/* 订阅弹层：列本片女优与系列，已订阅置灰 */
+/* 订阅弹层：列本片女优与系列，已订阅置灰。
+   z-index 必须高于抽屉的「播放层之上」态（--z-drawer-over 261）：
+   最近页可能保持着片单连播，此时详情抽屉是 261，弹层用抽屉基础层级会被盖住。 */
 .subm-mask {
-  position: fixed; inset: 0; z-index: 140; background: rgba(0, 0, 0, .62);
+  position: fixed; inset: 0; z-index: var(--z-modal); background: rgba(0, 0, 0, .62);
   display: flex; align-items: center; justify-content: center; padding: 20px;
 }
 .subm-box {
@@ -2717,6 +2944,51 @@ onBeforeUnmount(() => {
 .cast-add { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .cast-add .inp { flex: 1; min-width: 0; }
 .cast-on { color: var(--c-primary); font-weight: 600; }
+.version-cell { display: flex; flex-wrap: wrap; gap: 4px; }
+.version-warn { color: var(--c-warn); }
+/* 刮削预览：逐字段差异 + 字段锁 */
+.preview-box { width: min(680px, 96vw); }
+.pv-srcs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.pv-src {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: var(--r-full);
+  border: 1px solid var(--c-line); font-size: var(--fs-xs);
+  color: var(--c-text-2); background: var(--c-surface-2);
+}
+.pv-src.k-ok { border-color: var(--c-ok); color: var(--c-ok); }
+.pv-src.k-miss, .pv-src.k-skip { opacity: .6; }
+.pv-src.k-blocked, .pv-src.k-parse_err { border-color: var(--c-err); color: var(--c-err); }
+.pv-src.k-neterr { border-color: var(--c-warn); color: var(--c-warn); }
+.pv-fields {
+  display: flex; flex-direction: column; gap: 8px;
+  max-height: 48vh; overflow: auto; margin: 6px 0; padding-right: 2px;
+}
+.pv-field {
+  padding: 8px 10px; border-radius: var(--r-md);
+  border: 1px solid var(--c-line); background: var(--c-surface-2);
+}
+.pv-field.changed { border-color: var(--c-primary-line); }
+.pv-field.locked { background: var(--c-surface-3); }
+.pv-field-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); }
+.pv-source { font-size: var(--fs-xs); color: var(--c-text-3); }
+.pv-lock.on { color: var(--c-warn); border-color: var(--c-warn); }
+.pv-vals {
+  display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap;
+  margin-top: 4px; font-size: var(--fs-sm); line-height: 1.5;
+}
+.pv-cur { color: var(--c-text-3); text-decoration: line-through; }
+.pv-arrow { color: var(--c-text-3); }
+.pv-new { color: var(--c-text); word-break: break-word; }
+.pv-img {
+  display: block; width: 88px; height: 120px; margin-top: 6px;
+  object-fit: cover; border-radius: var(--r-sm); border: 1px solid var(--c-line);
+  background: var(--c-bg-2);
+}
+.pv-apply {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin-top: 6px; font-size: var(--fs-sm); color: var(--c-text-2); cursor: pointer;
+}
+.pv-apply input { accent-color: var(--c-primary); }
 /* AI 已就绪时入口按钮高亮，未启用时保持中性外观 */
 .ai-entry-on { border-color: var(--c-primary); color: var(--c-primary); }
 

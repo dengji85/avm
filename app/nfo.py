@@ -220,8 +220,46 @@ def _year_of(movie: Dict[str, Any]) -> str:
     return _valid_date(movie.get("release_date"))[:4]
 
 
+def render_title(movie: Dict[str, Any], mode: str = "default",
+                 template: str = "{title}") -> str:
+    """按导出配置渲染 NFO 标题。
+
+    - default      ：原样使用库内标题；
+    - without_code ：去掉标题开头的番号（"ABC-123 标题" → "标题"）；
+    - code_only    ：只用番号（没有番号时退回标题）；
+    - custom       ：模板渲染，支持 {code} {title} {actress} {actresses}
+                     {studio} {series} {date}；{actress} 永远是第一位女优。
+    """
+    title = str(movie.get("title") or "").strip()
+    code = str(movie.get("code") or "").strip()
+    mode = str(mode or "default").lower()
+    if mode == "code_only":
+        return code or title
+    if mode == "without_code" and code and title:
+        stripped = re.sub(
+            r"^\s*" + re.escape(code) + r"[\s\-_:：|/]*", "", title, flags=re.I).strip()
+        return stripped or title
+    if mode == "custom":
+        actresses = [str(a).strip() for a in (movie.get("actresses") or []) if str(a).strip()]
+        values = {
+            "code": code,
+            "title": title or code,
+            "actress": actresses[0] if actresses else "",
+            "actresses": " / ".join(actresses),
+            "studio": str(movie.get("studio") or ""),
+            "series": str(movie.get("series") or ""),
+            "date": str(movie.get("release_date") or ""),
+        }
+        out = str(template or "{title}")
+        for key, value in values.items():
+            out = out.replace("{" + key + "}", value)
+        return out.strip() or title or code
+    return title or code
+
+
 def build_nfo_root(movie: Dict[str, Any], poster: str = "", fanart: str = "",
-                   rating_field: str = "userrating") -> ET.Element:
+                   rating_field: str = "userrating", title_mode: str = "default",
+                   title_template: str = "{title}") -> ET.Element:
     """把影片记录构造成 Kodi/Emby 风格 ``<movie>`` 元素。
 
     poster / fanart 传**相对文件名**（如 ``ABC-123-poster.jpg``），不要传绝对路径
@@ -239,7 +277,7 @@ def build_nfo_root(movie: Dict[str, Any], poster: str = "", fanart: str = "",
             return
         ET.SubElement(root, tag).text = str(value)
 
-    add("title", movie.get("title") or movie.get("code"))
+    add("title", render_title(movie, title_mode, title_template))
     add("originaltitle", movie.get("original_title"))
     # num：AV 刮削圈的番号约定，Kodi/Emby 忽略但无害。
     # 注意绝不把番号写进 <id> —— 那是 Kodi 的库内主键，写错会造成条目错乱。
@@ -297,10 +335,13 @@ def pretty(root: ET.Element) -> str:
 
 
 def build_nfo(movie: Dict[str, Any], poster: str = "", fanart: str = "",
-              rating_field: str = "userrating") -> str:
+              rating_field: str = "userrating", title_mode: str = "default",
+              title_template: str = "{title}") -> str:
     """生成 NFO 文本（兼容旧调用：不传图片时与历史行为一致）。"""
     return pretty(build_nfo_root(movie, poster=poster, fanart=fanart,
-                                 rating_field=rating_field))
+                                 rating_field=rating_field,
+                                 title_mode=title_mode,
+                                 title_template=title_template))
 
 
 def read_nfo_root(path: str | Path) -> Optional[ET.Element]:

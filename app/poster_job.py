@@ -71,8 +71,27 @@ def cancel() -> Dict[str, Any]:
 def _rows() -> List[Dict[str, Any]]:
     with db() as conn:
         cur = conn.execute(
-            "SELECT id, code, key, cover FROM movies WHERE cover <> '' ORDER BY id")
+            "SELECT id, code, title, key, cover FROM movies WHERE cover <> '' ORDER BY id")
         return [dict(r) for r in cur.fetchall()]
+
+
+def preview_targets(force: bool = False, upgrade: bool = False,
+                    limit: int = 8) -> Dict[str, Any]:
+    """批量海报的影响面预览；只读，不启动任务。
+
+    默认只统计「还没有竖版海报」的影片；force / upgrade 会处理所有有封面的影片。
+    """
+    rows = _rows()
+    if not force and not upgrade:
+        rows = [r for r in rows
+                if images.poster_path(str(r.get("cover") or "")) is None]
+    take = rows[:max(1, min(20, int(limit or 8)))]
+    sample = [{
+        "id": r["id"],
+        "code": r.get("code") or "",
+        "title": r.get("title") or "",
+    } for r in take]
+    return {"total": len(rows), "sample": sample}
 
 
 def _run(force: bool, upgrade: bool) -> None:

@@ -15,11 +15,13 @@ import {
   setPin, privacyState, privacyLock, trustedDevices, revokeTrusted,
   totpStatus, totpSetup, totpEnable, totpDisable,
   listApiKeys, createApiKey, revokeApiKey,
-  embyStatus, embyTest, embyRefresh, listSubtitleSources,
+  embyStatus, embyTest, embyRefresh, listSubtitleSources, tagRules,
+  saveTagRules as apiSaveTagRules, testTagRules,
 } from '../api.js'
 import { toast, confirmDialog, fmtAgo, fmtDateTime, prettyHostPath, setSiteTitle, isLocalHost } from '../utils.js'
 import { useTasks } from '../composables/useTasks.js'
 import { basicOnly, setBasicOnly, resetGuide } from '../composables/useGuide.js'
+import { aiWorkspace } from '../composables/aiWorkspace.js'
 import { LANGUAGES, i18nState, setLang } from '../i18n'
 import { t } from '../i18n/index.js'
 
@@ -31,6 +33,7 @@ const TABS = [
   ['general', 'settings.tab.general'],
   ['library', 'settings.tab.library'],
   ['scraper', 'settings.tab.scraper'],
+  ['tags', 'settings.tab.tags'],
   ['subtitles', 'settings.tab.subtitles'],
   ['ingest', 'settings.tab.ingest'],
   ['remote', 'settings.tab.remote'],
@@ -48,6 +51,7 @@ const TAB_ICONS = {
   general: 'M4 7h16M4 12h16M4 17h16M9 5v4M15 10v4M8 15v4',
   library: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   scraper: 'M10.5 3a7.5 7.5 0 1 0 4.7 13.4l4.7 4.7 1.4-1.4-4.7-4.7A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z',
+  tags: 'M3 12l9-9h6a3 3 0 0 1 3 3v6l-9 9zM16 8h.01',
   subtitles: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 3V6a1 1 0 0 1 1-1zM7 10h6M7 13h9',
   ingest: 'M10 3a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5V11h1a2 2 0 1 1 0 4h-1v3.5a1.5 1.5 0 0 1-1.5 1.5H12v-1a2 2 0 1 0-4 0v1H4.5A1.5 1.5 0 0 1 3 18.5V15H2a2 2 0 1 1 0-4h1V7.5A1.5 1.5 0 0 1 4.5 6H8V5a2 2 0 0 1 2-2z',
   remote: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z',
@@ -128,6 +132,11 @@ const cfg = reactive({
     neutral_title: true, pause_when_hidden: true, lock_on_start: false,
     site_subtitle: '',
   },
+  // 文件名标签规则（tag_rules.py）：开关、置信度、单条规则覆盖与国产词表
+  tags: {
+    derive_enabled: true, min_confidence: 30, rules: {},
+    extra_studios: {}, extra_codes: {},
+  },
 })
 
 /* 常见站点预设：首次进入或点「添加常见站点」时一次性补入。
@@ -145,6 +154,130 @@ const providers = reactive({ available: [], active: [] })
 const provOn = reactive({})
 const saving = ref(false)
 const loading = ref(false)
+
+/* ---------------- 文件名标签规则 ---------------- */
+const rulesList = ref([])
+const ruleState = reactive({})
+const extraStudiosText = ref('')
+const extraCodesText = ref('')
+const tagTestName = ref('')
+const tagTestHits = ref([])
+const tagTestMsg = ref('')
+const tagTesting = ref(false)
+
+function pairsToText(obj) {
+  return Object.entries(obj || {}).map(([k, v]) => k + '=' + v).join('\n')
+}
+function textToPairs(text) {
+  const out = {}
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const s = line.trim()
+    if (!s || s.startsWith('#')) continue
+    const i = s.indexOf('=')
+    if (i <= 0) continue
+    const key = s.slice(0, i).trim()
+    const value = s.slice(i + 1).trim()
+    if (key && value) out[key] = value
+  }
+  return out
+}
+function syncTagRuleState() {
+  const overrides = cfg.tags.rules || {}
+  for (const rule of rulesList.value) {
+    const patch = overrides[rule.id] || {}
+    ruleState[rule.id] = {
+      enabled: rule.enabled !== false,
+      confidence: Number(
+        patch.confidence != null ? patch.confidence
+          : (rule.confidence != null ? rule.confidence : rule.default_confidence)) || 0,
+      pattern: String(patch.pattern || rule.pattern || rule.default_pattern || ''),
+    }
+  }
+}
+async function loadTagRules() {
+  try {
+    const r = await tagRules()
+    rulesList.value = (r && r.items) || []
+  } catch (e) {
+    rulesList.value = []
+  }
+  syncTagRuleState()
+}
+function rulePatternError(rule) {
+  const pattern = String((ruleState[rule.id] || {}).pattern || '')
+  if (!pattern) return ''
+  try { new RegExp(pattern, 'i'); return '' } catch (e) { return e.message }
+}
+function resetRulePattern(rule) {
+  if (ruleState[rule.id]) ruleState[rule.id].pattern = rule.default_pattern || ''
+}
+/** 把当前表单收敛成 PUT /tags/rules 需要的草稿；只提交与默认值不同的项。 */
+function draftTags() {
+  const rules = {}
+  for (const rule of rulesList.value) {
+    const st = ruleState[rule.id] || {}
+    const patch = {}
+    if (st.enabled === false) patch.enabled = false
+    const conf = Math.max(0, Math.min(100, Math.round(Number(st.confidence) || 0)))
+    if (conf !== Number(rule.default_confidence)) patch.confidence = conf
+    const pattern = String(st.pattern || '').trim()
+    if (pattern && pattern !== String(rule.default_pattern || '').trim()) {
+      patch.pattern = pattern
+    }
+    if (Object.keys(patch).length) rules[rule.id] = patch
+  }
+  return {
+    derive_enabled: !!cfg.tags.derive_enabled,
+    min_confidence: Math.max(0, Math.min(100,
+      Math.round(Number(cfg.tags.min_confidence) || 0))),
+    rules,
+    extra_studios: textToPairs(extraStudiosText.value),
+    extra_codes: textToPairs(extraCodesText.value),
+  }
+}
+async function saveTagRules() {
+  if (!rulesList.value.length) {
+    toast(t('settings.tagRuleEmpty'), 'err')
+    return
+  }
+  const bad = rulesList.value.find((rule) => rulePatternError(rule))
+  if (bad) {
+    toast(t('settings.tagPatternInvalid', {
+      id: bad.id, msg: rulePatternError(bad),
+    }), 'err')
+    return
+  }
+  saving.value = true
+  try {
+    await apiSaveTagRules(draftTags())
+    toast(t('settings.tagRulesSaved'), 'ok')
+    await load()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    saving.value = false
+  }
+}
+async function runTagRuleTest() {
+  const name = tagTestName.value.trim()
+  if (!name) {
+    toast(t('settings.tagTestRequired'), 'err')
+    return
+  }
+  tagTesting.value = true
+  tagTestMsg.value = ''
+  tagTestHits.value = []
+  try {
+    const r = await testTagRules({ name, tags: draftTags() })
+    tagTestHits.value = (r && r.items) || []
+    if (r && r.derive_enabled === false) tagTestMsg.value = t('settings.tagTestDisabled')
+    else if (!tagTestHits.value.length) tagTestMsg.value = t('settings.tagTestNone')
+  } catch (e) {
+    tagTestMsg.value = e.message
+  } finally {
+    tagTesting.value = false
+  }
+}
 
 /* ---------------- 在线字幕源 ---------------- */
 const subSources = ref([])
@@ -328,6 +461,14 @@ async function load() {
       },
       c.privacy,
     )
+    cfg.tags = Object.assign(
+      { derive_enabled: true, min_confidence: 30, rules: {},
+        extra_studios: {}, extra_codes: {} },
+      c.tags,
+    )
+    extraStudiosText.value = pairsToText(cfg.tags.extra_studios)
+    extraCodesText.value = pairsToText(cfg.tags.extra_codes)
+    await loadTagRules()
     loadStreamCache()
     loadDiskCache()
     loadSecurity()
@@ -1143,6 +1284,11 @@ function openAiCenter() {
   state.view = 'ai'
 }
 
+/** 「让助手改」：打开助手并预填一句话，具体改哪一项、改成什么由用户补充 */
+function askAssistant() {
+  aiWorkspace.askAssistant(t('settings.askAssistantPh'))
+}
+
 async function save() {
   saving.value = true
   aiOk.value = null
@@ -1557,6 +1703,9 @@ onMounted(async () => {
       </button>
       <button class="btn tiny ghost" @click="rerunOnboarding">{{ $t('guide.rerun') }}</button>
       <button class="btn tiny ghost" @click="state.guideOpen = true">{{ $t('guide.help') }}</button>
+      <button class="btn tiny ghost" :title="$t('ai.chat.manageHint')" @click="askAssistant">
+        {{ $t('settings.askAssistant') }}
+      </button>
       <button class="btn tiny ghost" @click="openAiCenter">{{ $t('aiCenter.open') }}</button>
     </div>
 
@@ -2006,6 +2155,7 @@ onMounted(async () => {
               <div class="field"><label>Cookie</label><input v-model="cfg.scraper.javdb.cookie" :placeholder="$t('settings.cookieOpt2')" /></div>
             </div>
 
+            <p class="hint">{{ $t('settings.customSourceHint') }}</p>
             <details class="adv">
               <summary>{{ $t('settings.advJson') }}</summary>
               <textarea v-model="jsonText" rows="7" spellcheck="false"></textarea>
@@ -2154,6 +2304,154 @@ onMounted(async () => {
       </template>
 
       <!-- ============ 在线字幕源 ============ -->
+      <!-- ============ 文件名标签规则 ============ -->
+      <template v-else-if="tab === 'tags'">
+        <details class="panel tag-guide">
+          <summary class="panel-head">
+            {{ $t('settings.tagGuideTitle') }}
+            <span class="sub">{{ $t('settings.tagGuideToggle') }}</span>
+          </summary>
+          <div class="panel-body">
+            <h4>{{ $t('settings.tagGuideHowTitle') }}</h4>
+            <ul>
+              <li>{{ $t('settings.tagGuideHow1') }}</li>
+              <li>{{ $t('settings.tagGuideHow2') }}</li>
+              <li>{{ $t('settings.tagGuideHow3') }}</li>
+            </ul>
+            <h4>{{ $t('settings.tagGuideConfTitle') }}</h4>
+            <ul>
+              <li>{{ $t('settings.tagGuideConf1') }}</li>
+              <li>{{ $t('settings.tagGuideConf2') }}</li>
+              <li>{{ $t('settings.tagGuideConf3') }}</li>
+              <li>{{ $t('settings.tagGuideConf4') }}</li>
+            </ul>
+            <h4>{{ $t('settings.tagGuideFixTitle') }}</h4>
+            <ul>
+              <li>{{ $t('settings.tagGuideFix1') }}</li>
+              <li>{{ $t('settings.tagGuideFix2') }}</li>
+              <li>{{ $t('settings.tagGuideFix3') }}</li>
+            </ul>
+            <h4>{{ $t('settings.tagGuideDictTitle') }}</h4>
+            <ul>
+              <li>{{ $t('settings.tagGuideDict1') }}</li>
+              <li>{{ $t('settings.tagGuideDict2') }}</li>
+              <li>{{ $t('settings.tagGuideDict3') }}</li>
+            </ul>
+          </div>
+        </details>
+
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.tagRulesTitle') }}
+            <span class="sub">{{ $t('settings.tagRulesSub') }}</span>
+            <button class="btn tiny ghost" style="margin-left:auto" @click="askAssistant">
+              {{ $t('settings.askAssistant') }}
+            </button>
+          </div>
+          <div class="panel-body">
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.tagDeriveEnabled') }}</label>
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.tags.derive_enabled" /><span class="track"></span>
+              </label>
+            </div>
+            <p class="muted sm">{{ $t('settings.tagDeriveHint') }}</p>
+            <div class="field-row">
+              <label>{{ $t('settings.tagMinConfidence') }}</label>
+              <div class="hstack">
+                <input type="number" min="0" max="100" v-model="cfg.tags.min_confidence" style="width:100px" />
+                <span class="muted">{{ $t('settings.tagMinConfidenceHint') }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.tagRuleList') }}
+            <span class="sub">{{ $t('settings.tagRuleListSub') }}</span>
+          </div>
+          <div class="panel-body">
+            <div v-for="rule in rulesList" :key="rule.id" class="tag-rule">
+              <div class="field-row">
+                <label class="toggle">
+                  <input type="checkbox" v-model="ruleState[rule.id].enabled" /><span class="track"></span>
+                </label>
+                <div class="hstack grow">
+                  <b>{{ rule.tag }}</b>
+                  <code>{{ rule.id }}</code>
+                  <span class="muted sm">{{ rule.group }}</span>
+                </div>
+                <input type="number" min="0" max="100" v-model="ruleState[rule.id].confidence" style="width:90px" />
+                <span class="muted sm">{{ $t('settings.tagRuleConfidence') }}</span>
+              </div>
+              <details class="adv">
+                <summary>{{ $t('settings.tagRulePattern') }}</summary>
+                <p class="hint">{{ $t('settings.tagRulePatternHint') }}</p>
+                <textarea v-model="ruleState[rule.id].pattern" rows="2" spellcheck="false"></textarea>
+                <div class="hstack" style="margin-top:6px">
+                  <button class="link-btn" @click="resetRulePattern(rule)">
+                    {{ $t('settings.tagRulePatternReset') }}
+                  </button>
+                  <span v-if="rulePatternError(rule)" class="tag-err">
+                    {{ $t('settings.tagRulePatternBad', { msg: rulePatternError(rule) }) }}
+                  </span>
+                </div>
+              </details>
+            </div>
+            <p v-if="!rulesList.length" class="muted">{{ $t('settings.tagRuleEmpty') }}</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.tagTestTitle') }}
+            <span class="sub">{{ $t('settings.tagTestSub') }}</span>
+          </div>
+          <div class="panel-body">
+            <p class="hint">{{ $t('settings.tagTestHint') }}</p>
+            <div class="hstack">
+              <input v-model="tagTestName" :placeholder="$t('settings.tagTestPh')"
+                     style="flex:1 1 auto;min-width:220px" />
+              <button class="btn" :disabled="tagTesting" @click="runTagRuleTest">
+                {{ tagTesting ? $t('settings.tagTesting') : $t('settings.tagTestBtn') }}
+              </button>
+            </div>
+            <p v-if="tagTestMsg" class="muted sm">{{ tagTestMsg }}</p>
+            <div v-if="tagTestHits.length" class="tag-test-list">
+              <div v-for="hit in tagTestHits" :key="hit.name" class="tag-test-row">
+                <b>{{ hit.name }}</b>
+                <span class="badge ok">{{ hit.confidence }}%</span>
+                <span class="muted sm">{{ hit.group }} · {{ hit.rule_id }}</span>
+                <span class="muted sm ellipsis" :title="hit.evidence">{{ hit.evidence }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.tagCustomTitle') }}</div>
+          <div class="panel-body">
+            <p class="hint">{{ $t('settings.tagCustomHint') }}</p>
+            <div class="field">
+              <label>{{ $t('settings.tagExtraStudios') }}</label>
+              <textarea v-model="extraStudiosText" rows="4" spellcheck="false"
+                        :placeholder="$t('settings.tagExtraStudiosPh')"></textarea>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.tagExtraCodes') }}</label>
+              <textarea v-model="extraCodesText" rows="4" spellcheck="false"
+                        :placeholder="$t('settings.tagExtraCodesPh')"></textarea>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveTagRules">
+              {{ $t('settings.tagRulesSave') }}
+            </button>
+          </div>
+        </div>
+      </template>
+
       <template v-else-if="tab === 'subtitles'">
         <div class="panel">
           <div class="panel-head">
@@ -3022,6 +3320,23 @@ onMounted(async () => {
 <style scoped>
 /* 设置页：左栏竖排导航 + 右侧内容 */
 .set-shell { flex: 1; min-height: 0; display: flex; }
+/* 文件名标签：教程、规则行与测试结果 */
+.tag-guide > summary { list-style: none; cursor: pointer; }
+.tag-guide > summary::-webkit-details-marker { display: none; }
+.tag-guide > summary:hover { color: var(--c-text); }
+.tag-guide[open] > summary { border-bottom: 1px solid var(--c-line); }
+.tag-guide h4 { margin: 10px 0 4px; font-size: var(--fs-sm); color: var(--c-text); }
+.tag-guide h4:first-child { margin-top: 0; }
+.tag-guide ul { margin: 0 0 8px; padding-left: 18px; color: var(--c-text-2); font-size: var(--fs-sm); line-height: 1.7; }
+.tag-rule { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px dashed var(--c-line); }
+.tag-rule:last-child { border-bottom: 0; margin-bottom: 0; padding-bottom: 0; }
+.tag-err { color: var(--c-danger, #e5484d); font-size: 11.5px; }
+.tag-test-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.tag-test-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 8px; border: 1px solid var(--c-line);
+  border-radius: var(--r-sm); background: var(--c-surface-2);
+}
 .set-rail {
   flex: none; width: 152px; display: flex; flex-direction: column; gap: 2px;
   padding: 10px 8px;

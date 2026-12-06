@@ -387,6 +387,108 @@ def link(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ----------------------------------------------------------------- 页面元数据采集
+# 浏览器插件「采集元数据」：用户在页面上确认 / 修改字段后一次性写入。
+# 与刮削的区别是来源明确（browser:*）、且由用户逐项确认，因此允许覆盖已有空值
+# 之外的字段；字段锁仍然生效（apply_metadata 内统一判断）。
+_META_TEXT_FIELDS = ("title", "original_title", "plot", "release_date", "studio",
+                     "publisher", "series", "cover", "fanart")
+
+
+def _collect_list(value: Any) -> List[str]:
+    """把逗号 / 顿号 / 换行分隔的字符串或数组收敛成去重列表。"""
+    if isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = re.split(r"[,，、/|\n]+", str(value or ""))
+    out: List[str] = []
+    for item in raw:
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name[:80])
+    return out[:50]
+
+
+def _norm_date(value: Any) -> str:
+    """把 2026/1/2、2026.1.2、2026年1月2日 统一成 YYYY-MM-DD。"""
+    m = re.match(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", str(value or ""))
+    if not m:
+        return ""
+    y, mo, d = (int(x) for x in m.groups())
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return ""
+    return "%04d-%02d-%02d" % (y, mo, d)
+
+
+def save_metadata(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """浏览器插件采集页面字段：按番号 / 页面地址幂等建片，再写入用户确认的元数据。"""
+    if not enabled():
+        return {"ok": False, "message": "浏览器接入已关闭"}
+    data = dict(payload or {})
+    code = str(data.get("code") or "").strip()
+    page_url = str(data.get("page_url") or "").strip()
+    title = str(data.get("title") or "").strip()[:300]
+    if not code and not page_url:
+        return {"ok": False, "message": "缺少番号或页面地址"}
+
+    # 复用 link() 的建片 / 来源 / 别名逻辑；页面会作为一条来源挂在作品下，
+    # 之后仍可在详情页打开原站。
+    linked = link(conn, {
+        "code": code,
+        "page_url": page_url,
+        "title": title,
+        "site": str(data.get("site") or "").strip(),
+        "site_id": str(data.get("site_id") or "").strip(),
+    })
+    if not linked.get("ok"):
+        return linked
+    movie_id = int(linked["movie_id"])
+
+    meta: Dict[str, Any] = {"source": "browser:" + (str(data.get("site") or "").strip() or "manual")}
+    for field in _META_TEXT_FIELDS:
+        value = str(data.get(field) or "").strip()
+        if not value:
+            continue
+        if field == "release_date":
+            value = _norm_date(value)
+            if not value:
+                continue
+        if field in ("cover", "fanart") and not _valid_http_url(value):
+            continue
+        meta[field] = value[:4000] if field == "plot" else value[:300]
+    for field in ("actresses", "genres", "tags"):
+        values = _collect_list(data.get(field))
+        if values:
+            meta[field] = values
+    try:
+        runtime = int(data.get("runtime") or 0)
+    except (TypeError, ValueError):
+        runtime = 0
+    if runtime > 0:
+        meta["runtime"] = runtime
+    try:
+        rating = float(data.get("rating") or 0)
+    except (TypeError, ValueError):
+        rating = 0.0
+    if rating > 0:
+        meta["rating"] = rating
+
+    from . import scraper
+    changed = scraper.apply_metadata(
+        conn, movie_id, meta, load_config(),
+        overwrite=bool(data.get("overwrite", True)),
+        mark_scraped=False,   # 仍允许后续在线刮削补齐这次没填的字段
+    )
+    return {
+        "ok": True,
+        "status": linked.get("status"),
+        "created": linked.get("status") == "created",
+        "movie_id": movie_id,
+        "source_id": linked.get("source_id"),
+        "changed": changed.get("changed") or [],
+    }
+
+
 # ----------------------------------------------------------------- 文本批量导入
 
 # 一行的形态：「片名或番号」+ 分隔符（制表符 / 逗号 / 竖线 / 空格）+ 播放地址。

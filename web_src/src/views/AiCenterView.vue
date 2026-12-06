@@ -151,6 +151,7 @@
                 <select v-model="job.kind" class="aic-sel" @change="onKindChange">
                   <option value="translate">{{ $t('settings.aiJobsTranslate') }}</option>
                   <option value="plot">{{ $t('settings.aiJobsPlot') }}</option>
+                  <option value="tags">{{ $t('settings.aiJobsTags') }}</option>
                 </select>
               </div>
               <div class="field">
@@ -370,6 +371,51 @@
           <p v-if="!traces.items.length" class="aic-empty">{{ $t('aiCenter.traceEmpty') }}</p>
         </template>
 
+        <template v-else-if="section === 'assistant'">
+          <div class="aic-bar">
+            <span class="hint">{{ $t('aiCenter.assistHint') }}</span>
+            <button class="btn tiny" @click="askAssistant('')">{{ $t('aiCenter.assistOpen') }}</button>
+          </div>
+          <div class="aic-card">
+            <div class="aic-card-head">
+              <strong>{{ $t('aiCenter.assistTitle') }}</strong>
+            </div>
+            <p class="hint">{{ $t('aiCenter.assistDesc') }}</p>
+            <div class="aic-examples">
+              <button v-for="ex in ASSIST_EXAMPLES" :key="ex.ask" class="btn tiny ghost"
+                      @click="askAssistant(ex.ask)">
+                {{ ex.label }}
+              </button>
+            </div>
+            <p class="hint">{{ $t('aiCenter.assistDraft') }}</p>
+            <p class="hint">{{ $t('aiCenter.assistLocal') }}</p>
+          </div>
+        </template>
+
+        <template v-else-if="section === 'actions'">
+          <div class="aic-bar">
+            <span class="hint">{{ $t('aiCenter.actionsHint') }}</span>
+            <button class="btn tiny ghost" :disabled="actions.loading" @click="loadActions">
+              {{ $t('common.refresh') }}
+            </button>
+          </div>
+          <div v-for="a in actions.items" :key="a.id" class="aic-card">
+            <div class="aic-card-head">
+              <span class="aic-tag">{{ a.kind }}</span>
+              <b>{{ a.title || ('#' + a.id) }}</b>
+              <span class="aic-badge">{{ actionStatus(a.status) }}</span>
+              <span class="hint">{{ fmtDateTime(a.created_at) }}</span>
+            </div>
+            <p v-if="a.reason" class="hint">{{ a.reason }}</p>
+            <div v-for="d in a.diff || []" :key="d.path" class="hint">
+              {{ d.label || d.path }}：{{ d.before }} → {{ d.after }}
+            </div>
+            <p v-for="w in a.warnings || []" :key="w" class="hint">{{ w }}</p>
+            <p v-if="a.error" class="aiw-err">{{ a.error }}</p>
+          </div>
+          <p v-if="!actions.items.length" class="aic-empty">{{ $t('aiCenter.actionsEmpty') }}</p>
+        </template>
+
         <template v-else-if="section === 'glossary'">
           <div class="aic-card">
             <p class="hint">{{ $t('settings.aiGlossaryHint') }}</p>
@@ -462,6 +508,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import {
+  aiActionList,
   aiGlossary, aiGlossarySave, aiGlossarySuggest,
   aiJobs, aiJobsCancelBatch, aiJobsCreate, aiJobsDelete,
   aiJobsDetail, aiJobsPreview, aiJobsRetry,
@@ -471,15 +518,34 @@ import {
 } from '../api.js'
 import { t } from '../i18n/index.js'
 import { state } from '../state.js'
+import { aiWorkspace } from '../composables/aiWorkspace.js'
 import { confirmDialog, fmtDateTime, toast } from '../utils.js'
 
 const SECTIONS = [
   { id: 'models', label: 'aiCenter.nav.models', icon: '🧠' },
+  { id: 'assistant', label: 'aiCenter.nav.assistant', icon: '✨' },
   { id: 'prompts', label: 'aiCenter.nav.prompts', icon: '📝' },
   { id: 'jobs', label: 'aiCenter.nav.jobs', icon: '⚙️' },
   { id: 'traces', label: 'aiCenter.nav.traces', icon: '🔍' },
+  { id: 'actions', label: 'aiCenter.nav.actions', icon: '🧾' },
   { id: 'glossary', label: 'aiCenter.nav.glossary', icon: '📖' },
 ]
+
+/** 助手能力示例：点一下打开浮层面板并预填，用户补完具体值再发送 */
+const ASSIST_EXAMPLES = computed(() => [
+  { label: t('ai.chat.chipManageSettings'), ask: t('ai.chat.chipManageSettingsQ') },
+  { label: t('ai.chat.chipManageRule'), ask: t('ai.chat.chipManageRuleQ') },
+  { label: t('ai.chat.chipManageSub'), ask: t('ai.chat.chipManageSubQ') },
+  { label: t('ai.chat.chipManageTask'), ask: t('ai.chat.chipManageTaskQ') },
+  { label: t('ai.chat.chipManageJob'), ask: t('ai.chat.chipManageJobQ') },
+  { label: t('ai.chat.chipManageActions'), ask: t('ai.chat.chipManageActionsQ') },
+  { label: t('aiCenter.assistExPoster'), ask: t('aiCenter.assistExPosterQ') },
+  { label: t('aiCenter.assistExNfo'), ask: t('aiCenter.assistExNfoQ') },
+])
+
+function askAssistant(text = '') {
+  aiWorkspace.askAssistant(text)
+}
 
 // 调用记录按用途分组：后端的 purpose 是「前缀 + 变体」（plot.subtitle.chunk 等），
 // 这里用分组名筛选，后端按「精确或同前缀」匹配，筛选项与真实 purpose 对得上。
@@ -728,7 +794,7 @@ const preview = reactive({ count: -1, estimate_chars: 0, loading: false })
 const jobs = reactive({ budget_chars_per_run: 0, job_concurrency: 2 })
 const batches = ref([])
 const active = ref(null)
-const scopes = ref({ translate: [], plot: [] })
+const scopes = ref({ translate: [], plot: [], tags: [] })
 const targets = ref(['zh-Hans', 'zh-Hant', 'en'])
 const detailBatch = ref(null)
 const detail = reactive({ items: [], page: 1, pages: 1, total: 0, status: '' })
@@ -739,6 +805,7 @@ const SCOPE_LABEL = {
   all_subtitled: 'aiCenter.scopeAllSub',
   no_plot: 'aiCenter.scopeNoPlot',
   from_meta: 'aiCenter.scopeFromMeta',
+  no_ai_tags: 'aiCenter.scopeNoAiTags',
   failed: 'aiCenter.scopeFailed',
 }
 const STATUS_LABEL = {
@@ -756,7 +823,9 @@ const TARGET_LABEL = {
 }
 
 function kindLabel(kind) {
-  return kind === 'plot' ? t('settings.aiJobsPlot') : t('settings.aiJobsTranslate')
+  if (kind === 'plot') return t('settings.aiJobsPlot')
+  if (kind === 'tags') return t('settings.aiJobsTags')
+  return t('settings.aiJobsTranslate')
 }
 function scopeLabel(scope) {
   const key = SCOPE_LABEL[scope]
@@ -1032,6 +1101,34 @@ async function clearTraces() {
   }
 }
 
+/* ---------- 助手变更记录 ---------- */
+const actions = reactive({ items: [], loading: false })
+const ACTION_STATUS = {
+  pending: 'ai.chat.actionPending',
+  applied: 'ai.chat.actionApplied',
+  reverted: 'ai.chat.actionReverted',
+  cancelled: 'ai.chat.actionCancelled',
+  expired: 'ai.chat.actionExpired',
+  failed: 'ai.chat.actionFailed',
+}
+
+function actionStatus(s) {
+  const key = ACTION_STATUS[s]
+  return key ? t(key) : (s || '')
+}
+
+async function loadActions() {
+  actions.loading = true
+  try {
+    const r = await aiActionList({ limit: 50 })
+    actions.items = r.items || []
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    actions.loading = false
+  }
+}
+
 /* ---------- 翻译术语表 ---------- */
 const glossary = reactive({ text: '', busy: false, ok: false, total: 0 })
 
@@ -1098,11 +1195,13 @@ watch(section, (v) => {
   if (v === 'prompts' && !prompts.items.length) loadPrompts()
   if (v === 'jobs') refreshJobs()
   if (v === 'traces' && !traces.items.length) loadTraces()
+  if (v === 'actions') loadActions()
   if (v === 'glossary' && !glossary.text) loadGlossary()
 })
 
 onMounted(() => {
   load()
+  if (section.value === 'actions') loadActions()
   // 有批次在跑时刷新列表与已展开的明细，跑完自动停
   jobTimer = setInterval(() => {
     if (!active.value) return
@@ -1315,6 +1414,8 @@ function goBack() {
 .aic-sel { width: 150px; }
 .aic-sel-sm { width: 130px; }
 .aic-num { width: 90px; }
+/* 助手能力示例：按钮自动换行，窄屏不横向溢出 */
+.aic-examples { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .aiw-err { color: var(--c-err); font-size: 12px; margin: 6px 0; }
 
 /* 窄屏：侧栏变成顶部横向滚动，内容列占满 */

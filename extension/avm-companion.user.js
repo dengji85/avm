@@ -2,7 +2,7 @@
 // @name         AVM Companion（片匣浏览器接入）
 // @name:en      AVM Companion
 // @namespace    https://github.com/dengji85/avm
-// @version      0.5.8
+// @version      0.6.0
 // @description  把在线观看的影片与真实观看时长同步到本地 AVM 片库；仅在你主动点击后上报，页面正文不上传。
 // @author       AVM
 // @license      MIT
@@ -25,7 +25,8 @@
  *  - 默认不自动上报：只有点击浮标/菜单后才读取页面元信息与播放器状态；
  *    唯一例外是「已在库的页面」自动续期：捕获到新的播放地址时只 POST 该地址
  *    与页面 URL，用于更新已有来源（不新建影片、不传正文），可在面板里关闭；
- *  - 只上报番号、标题、页面地址、站内 ID、可播放地址与播放秒数，不上传页面正文、Cookie 或 DOM；
+ *  - 只上报番号、标题、页面地址、站内 ID、可播放地址、播放秒数，以及你在
+ *    「采集元数据」面板里确认后提交的字段；不上传页面正文、Cookie 或 DOM；
  *  - 令牌与待补报队列只存在脚本自己的存储里，不写日志、不回显；
  *  - 播放地址候选只取 URL，不读取响应内容；界面上一律脱敏显示；
  *  - 不抓取、不下载、不转存任何媒体内容，不绕过付费或 DRM。
@@ -537,6 +538,88 @@
         (pendingNoCode && !(existing && existing.movie_id)) ? 'block' : 'none';
     }
   }
+  /* ---------------------------------------------------------------- 元数据采集
+   * 国产 / FC2 / 欧美站点常常没有稳定刮削源。这里从当前页面读取公开的
+   * OpenGraph / 描述信息做预填，用户在面板里确认或修改后再提交；
+   * 不加这一步，页面正文永远不会离开浏览器。 */
+  let metaFilled = false;
+  function metaContent(sel) {
+    const el = document.querySelector(sel);
+    if (!el) return '';
+    return String(el.getAttribute('content') || '').replace(/\s+/g, ' ').trim();
+  }
+  function guessMetaDefaults() {
+    const ogTitle = metaContent('meta[property="og:title"]') || metaContent('meta[name="twitter:title"]');
+    const ogImage = metaContent('meta[property="og:image"]') || metaContent('meta[name="twitter:image"]');
+    const desc = metaContent('meta[property="og:description"]') || metaContent('meta[name="description"]');
+    const poster = document.querySelector('video[poster]');
+    let date = '';
+    try {
+      const text = ((document.body && document.body.innerText) || '').slice(0, 5000);
+      const m = text.match(/20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}/);
+      if (m) date = m[0];
+    } catch (e) { /* 忽略 */ }
+    let cover = ogImage || (poster && poster.poster) || '';
+    // og:image 可能是相对路径；后端只接受带协议头的绝对地址
+    try { if (cover) cover = new URL(cover, location.href).href; } catch (e) { /* 保留原值 */ }
+    return {
+      code: guessCode() || '',
+      title: (ogTitle || document.title || '').slice(0, 300),
+      cover,
+      plot: desc.slice(0, 1000),
+      release_date: date,
+    };
+  }
+  function fillMetaForm(force) {
+    if (!panel || (metaFilled && !force)) return;
+    const d = guessMetaDefaults();
+    const set = (id, value) => {
+      const el = panel.querySelector('#' + id);
+      if (el && !el.value) el.value = value || '';
+    };
+    set('avm-m-code', d.code);
+    set('avm-m-title', d.title);
+    set('avm-m-cover', d.cover);
+    set('avm-m-plot', d.plot);
+    set('avm-m-date', d.release_date);
+    metaFilled = true;
+  }
+  async function savePageMetadata() {
+    if (!cfg.token) { toast('请先填写访问令牌'); openPanel(); return; }
+    const val = (id) => {
+      const el = panel && panel.querySelector('#' + id);
+      return el ? String(el.value || '').trim() : '';
+    };
+    const body = {
+      code: val('avm-m-code'),
+      title: val('avm-m-title'),
+      release_date: val('avm-m-date'),
+      studio: val('avm-m-studio'),
+      series: val('avm-m-series'),
+      actresses: val('avm-m-actresses'),
+      genres: val('avm-m-genres'),
+      tags: val('avm-m-tags'),
+      cover: val('avm-m-cover'),
+      plot: val('avm-m-plot'),
+      page_url: pageUrl(),
+      site: location.hostname,
+    };
+    if (!body.code && !body.page_url) { toast('请填写番号'); return; }
+    const btn = panel && panel.querySelector('#avm-m-save');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    const r = await api('ingest/metadata', 'POST', body);
+    if (btn) { btn.disabled = false; btn.textContent = '保存到片库'; }
+    if (!r.ok || !r.data || !r.data.ok) {
+      toast('保存失败：' + ((r.data && r.data.detail) || r.status));
+      return;
+    }
+    existing = { movie_id: r.data.movie_id };
+    applyFabState();
+    refreshPanel();
+    const n = (r.data.changed || []).length;
+    toast((r.data.created ? '已新建作品，填入 ' : '已更新 ') + n + ' 个字段');
+  }
+
   // 统一入库：FAB 单击与面板按钮共用；silent=true 表示失败时自动展开面板
   let adding = false;
   let linkedKey = '';
@@ -642,6 +725,21 @@
         <label style="display:block;opacity:.8;margin-top:6px"><input id="avm-autosync" type="checkbox"> 已在库的页面自动更新播放地址（签名过期时）</label>
         <button id="avm-match" style="width:100%;margin-top:8px;cursor:pointer">查询状态</button>
         <div style="margin-top:8px;opacity:.5;font-size:11px">主动点击后上报；已在库页面仅自动同步播放地址（只更新、不建片、不传正文）。断网心跳会排队补报</div>
+      </details>
+      <details id="avm-meta-box" style="margin-top:10px">
+        <summary style="cursor:pointer;opacity:.75;font-size:12px">采集元数据到片库</summary>
+        <div style="opacity:.55;font-size:11px;margin:8px 0 4px">从当前页预填，可修改；空白字段不会写入，已锁定的字段不会被覆盖。</div>
+        <input id="avm-m-code" placeholder="番号" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-title" placeholder="标题" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-date" placeholder="发行日期（YYYY-MM-DD）" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-studio" placeholder="厂牌" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-series" placeholder="系列" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-actresses" placeholder="女优（逗号分隔）" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-genres" placeholder="类型（逗号分隔）" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-tags" placeholder="标签（逗号分隔）" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-cover" placeholder="封面 URL" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <input id="avm-m-plot" placeholder="简介（可留空）" style="width:100%;margin-bottom:6px;box-sizing:border-box">
+        <button id="avm-m-save" style="width:100%;padding:8px;font-weight:600;cursor:pointer;background:#6c5ce7;color:#fff;border:0;border-radius:6px">保存到片库</button>
       </details>`;
     document.body.appendChild(panel);
     // 点击面板外任意位置关闭：pointerdown 比 click 早，不会与浮标/面板内部
@@ -691,6 +789,9 @@
       await doLink(true, '', true);   // 强制：用户已在确认框里点头
       refreshPanel();
     });
+    const metaBox = $('avm-meta-box');
+    if (metaBox) metaBox.addEventListener('toggle', () => { if (metaBox.open) fillMetaForm(); });
+    $('avm-m-save').addEventListener('click', savePageMetadata);
     return panel;
   }
   function togglePanel() {

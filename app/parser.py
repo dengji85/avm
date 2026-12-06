@@ -276,6 +276,7 @@ def parse_file(path: str | Path) -> Dict[str, Any]:
     return {
         "key": key,
         "code": code or "",
+        "code_raw": code_raw,
         "has_code": has_code,
         "code_rule": rule,
         "title": title,

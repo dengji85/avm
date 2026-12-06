@@ -44,6 +44,7 @@ export const aiWorkspace = reactive({
   chat,
   movie,
   openWorkspace,
+  askAssistant,
   close,
   seekToRef,
   syncMovie,
@@ -112,8 +113,19 @@ function openWorkspace(m, opts = {}) {
   statusProbed = true
   ai.refreshStatus()
   hydrate()
+  chat.restoreAction()
+  if (!m && !state.currentId) chat.loadDigest()
+  if (opts.ask) chat.input = String(opts.ask)
   if (opts.skill) chat.start(opts.skill)
   else chat.focus()
+}
+
+/**
+ * 从设置页 / AI 中心的快捷入口打开助手，并预填一句话。
+ * 只填不发送：用户可以补上具体值，也避免误触后直接消耗一次模型调用。
+ */
+function askAssistant(text = '') {
+  openWorkspace(null, { ask: text })
 }
 
 function close() {

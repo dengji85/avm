@@ -144,13 +144,63 @@ async function runQuality() { qualityLoading.value = true; try { quality.value =
 async function keepFile(kind, fileId, group) {
   const ok = await confirmDialog(t('maint.keepFileTitle'), t('maint.keepFileDesc', { n: (group.files || []).length - 1 }), { danger: true, okText: t('maint.confirmClean') })
   if (!ok) return
-  try { const r = await resolveDedup({ kind, keep_file_id: fileId, delete_files: true }); toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok'); await runDedup(); await load() } catch (e) { toast(e.message, 'err') }
+  try {
+    const body = { kind, keep_file_id: fileId, delete_files: true }
+    let r = await resolveDedup(body)
+    if (r && r.requires_confirm) {
+      const ok2 = await confirmDialog(
+        t('maint.dropOriginalTitle'),
+        t('maint.dropOriginalDesc', { n: (r.original_files || []).length }),
+        { danger: true, okText: t('maint.confirmClean') },
+      )
+      if (!ok2) return
+      r = await resolveDedup({ ...body, confirm_drop_original: true })
+    }
+    if (!r || r.ok === false) {
+      toast((r && r.message) || t('maint.cleanFailed'), 'err')
+      return
+    }
+    toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok')
+    await runDedup(); await load()
+  } catch (e) { toast(e.message, 'err') }
+}
+
+const VERSION_LABEL_KEYS = {
+  original: 'maint.versionOriginal', ltx: 'maint.versionLtx',
+  subtitle: 'maint.versionSubtitle', uncensored: 'maint.versionUncensored',
+  leak: 'maint.versionLeak', '4k': 'maint.version4k', vr: 'maint.versionVr',
+  part: 'maint.volume',
+}
+function versionLabel(k) { return t(VERSION_LABEL_KEYS[k] || k) }
+function versionTone(k) {
+  if (k === 'original') return 'ok'
+  if (k === 'ltx' || k === 'uncensored' || k === 'leak') return 'warn'
+  if (k === '4k') return 'accent'
+  return ''
 }
 async function cleanQuality(it) {
   if (it.keep_file_id) {
     const ok = await confirmDialog(t('maint.cleanLowTitle'), t('maint.cleanLowDesc', { keep: fmtSize(it.keep_size), cur: fmtSize(it.size) }), { danger: true, okText: t('maint.confirmClean') })
     if (!ok) return
-    try { const r = await resolveDedup({ kind: 'version', keep_file_id: it.keep_file_id, delete_files: true }); toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok'); await runQuality(); await load() } catch (e) { toast(e.message, 'err') }
+    try {
+      const body = { kind: 'version', keep_file_id: it.keep_file_id, delete_files: true }
+      let r = await resolveDedup(body)
+      if (r && r.requires_confirm) {
+        const ok2 = await confirmDialog(
+          t('maint.dropOriginalTitle'),
+          t('maint.dropOriginalDesc', { n: (r.original_files || []).length }),
+          { danger: true, okText: t('maint.confirmClean') },
+        )
+        if (!ok2) return
+        r = await resolveDedup({ ...body, confirm_drop_original: true })
+      }
+      if (!r || r.ok === false) {
+        toast((r && r.message) || t('maint.cleanFailed'), 'err')
+        return
+      }
+      toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok')
+      await runQuality(); await load()
+    } catch (e) { toast(e.message, 'err') }
   } else {
     const ok = await confirmDialog(t('maint.delRecTitle'), t('maint.delRecDesc', { path: it.path || it.title || '' }), { danger: true, okText: t('maint.confirmDelete') })
     if (!ok) return
@@ -418,9 +468,12 @@ onMounted(() => { load(); loadSoftware(); loadRoots(); loadOrphans() })
               <div class="dg-head"><b class="badge code">{{ g.code || '?' }}</b> {{ g.title || '' }}
                 <span v-if="g.multi_part" class="badge mp" :title="$t('maint.volumeTip')">{{ $t('maint.volume') }}</span>
               </div>
-              <div v-for="f in g.files" :key="f.id" class="dg-file">
+              <div v-for="f in g.files" :key="f.id" class="dg-file"
+                   :class="{ recommended: f.id === g.recommended_file_id }">
                 <span class="dg-path ellipsis" :title="f.path">{{ f.path }}</span>
                 <span class="badge">{{ f.resolution || '—' }}</span>
+                <span v-for="lb in f.labels || []" :key="lb" class="badge" :class="versionTone(lb)">{{ versionLabel(lb) }}</span>
+                <span v-if="f.id === g.recommended_file_id" class="badge ok">{{ $t('maint.recommendedKeep') }}</span>
                 <button v-if="!g.multi_part" class="btn tiny" @click="keepFile('version', f.id, g)">{{ $t('maint.keepThis') }}</button>
                 <span v-else class="muted sm">{{ $t('maint.volume') }}</span>
               </div>
@@ -581,6 +634,7 @@ onMounted(() => { load(); loadSoftware(); loadRoots(); loadOrphans() })
 .dd-group { margin-bottom: var(--sp-3); border: 1px solid var(--c-line); border-radius: var(--r-md); overflow: hidden; }
 .dg-head { padding: var(--sp-2) var(--sp-3); background: var(--c-surface-2); font-size: var(--fs-sm); display: flex; align-items: center; gap: var(--sp-2); }
 .dg-file { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border-top: 1px solid var(--c-line); font-size: var(--fs-sm); }
+.dg-file.recommended { background: var(--c-primary-soft); }
 .dg-path { flex: 1; min-width: 0; color: var(--c-text-2); font-family: 'JetBrains Mono', monospace; font-size: var(--fs-xs); }
 .sm { font-size: var(--fs-sm); }
 .q-item { gap: var(--sp-2); } .q-title { flex: 1; min-width: 0; color: var(--c-text-2); font-size: var(--fs-sm); } .q-size { font-family: 'JetBrains Mono', monospace; font-size: var(--fs-xs); color: var(--c-text-3); }

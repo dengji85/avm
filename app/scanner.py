@@ -523,7 +523,15 @@ def register_sidecar_subtitles_after_scan(progress_cb=None) -> int:
 
 
 def preview_parse(names):
-    """供前端「文件名解析预览」使用：返回每个输入名的解析结果（纯文件名解析，不访问磁盘）。"""
+    """供前端「文件名解析诊断」使用：返回每个输入名的解析结果（不访问磁盘）。
+
+    除番号本身外，还给出置信度与命中证据：用户能看清「为什么识别成这个番号」，
+    并据此在导入前手动修正（典型如 MDBK-346 被误当成麻豆 MD）。
+    """
+    rule_confidence = {
+        "FC2": 98, "HEYZO": 98, "XXX-AV": 96, "MARKET": 92,
+        "DATE-NUM": 80, "TOKYOHOT": 85, "STANDARD": 90,
+    }
     out = []
     for nm in names:
         nm = str(nm)
@@ -531,13 +539,33 @@ def preview_parse(names):
             r = parse_file(nm)
         except Exception:
             r = {"has_code": 0, "code": "", "code_rule": "", "part": 1, "subtitle": 0, "uncensored": 0}
+        code = r.get("code") or ""
+        rule = r.get("code_rule") or ""
+        from_dir = "(dir)" in rule
+        base_rule = rule.replace("(dir)", "")
+        confidence = rule_confidence.get(base_rule, 0) if code else 0
+        if code and from_dir:
+            confidence = max(0, confidence - 20)
+        if code:
+            evidence = "规则 %s 命中「%s」" % (base_rule, r.get("code_raw") or code)
+            if from_dir:
+                evidence += "（文件名无番号，取自所在目录名）"
+        else:
+            evidence = "文件名与所在目录名都未命中番号规则"
         out.append({
             "input": nm,
             "matched": bool(r.get("has_code")),
-            "code": r.get("code") or "",
-            "rule": r.get("code_rule") or "",
+            "code": code,
+            "rule": rule,
+            "confidence": confidence,
+            "evidence": evidence,
+            "title": r.get("title") or "",
             "part": r.get("part") or 1,
+            "resolution": r.get("resolution") or "",
             "subtitle": bool(r.get("subtitle")),
             "uncensored": bool(r.get("uncensored")),
+            "leak": bool(r.get("leak")),
+            "hd4k": bool(r.get("hd4k")),
+            "vr": bool(r.get("vr")),
         })
     return out

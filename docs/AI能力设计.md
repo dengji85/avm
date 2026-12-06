@@ -274,8 +274,8 @@ python run.py mcp        # stdio
 
 | 项 | 说明 |
 | --- | --- |
-| 工具 | `search_movies` / `movie_detail` / `library_stats` / `library_vocab`（与 MCP 同一批实现，卡片裁剪共用 `agent.card/detail`） |
-| 循环 | 模型调工具 → 结果回灌 → 再调，直到给出结论；`max_steps=4` 硬上限，`stopped=max_steps` 表示被截断 |
+| 工具 | 只读：`search_movies` / `movie_detail` / `library_stats` / `library_vocab` / `web_lookup` / `settings_search` / `settings_read` / `tag_rules_list` / `regex_test` / `subscription_rules_list`；草稿：`settings_plan` / `tag_rules_plan` / `subscription_rule_plan`（注册表在 `agent_tools.py`，卡片裁剪共用 `card/detail`） |
+| 循环 | 模型调工具 → 结果回灌 → 再调，直到给出结论；`max_steps=6` 硬上限，`stopped=max_steps` 表示被截断 |
 | 容错 | 工具异常、参数非法 → 转成工具错误回灌，不中断整轮；单次结果超 3500 字符截断再回灌 |
 | 返回 | `{answer, steps, items, rows, note, stopped}`；`steps` 在结果卡里折叠展示（工具名 + 摘要 + 耗时） |
 | 降级链 | 前端：agent → 单步规划 `/ai/library-qa` → 本地条件解析。任一层失败都还有结果，不报错 |
@@ -283,6 +283,8 @@ python run.py mcp        # stdio
 | 流式 | `POST /api/ai/agent/stream`（SSE）：每完成一次工具调用推一条 `step`，结论走 `app/ai_core.chat_stream` 逐字推 `delta`，最后一条 `done` 与非流式返回同构。收尾固定用**不带工具的一次流式调用**——模型没有工具可调就只能把话说完，不会把步数烧光还不给结论。前端 `api.aiAgentStream` 用 fetch + ReadableStream 解析（EventSource 发不了 POST）。 |
 
 **为什么不引入 agent 框架**：`ai_core` 已经管着重试、超时、用量、轨迹与模型池；框架自带 HTTP 客户端，接进来要么绕开这些能力，要么写一层适配器，而循环本身只有几十行。真正决定效果的是工具集与提示词。若以后要换引擎，`agent.TOOLS` 的 schema 可直接喂给 smolagents / PydanticAI。
+
+> 助手从「只读问答」升级为「设置 / 正则 / 订阅 / 批量任务草稿 + 人工确认执行」的设计，见 [AI助手增强设计.md](AI助手增强设计.md)。
 
 ### 8.5 联网查资料（`app/websearch.py`）
 
@@ -296,10 +298,29 @@ python run.py mcp        # stdio
 | 上下文 | 前端把当前影片的番号/标题随请求带给 agent（`movie` 字段），「这部讲什么，网上查查」才能落到位 |
 | 自检 | `python run.py web-check "查询词"` |
 
+### 8.6 设置 / 正则 / 订阅规则草稿（P0）
+
+助手不只读：它可以把「改设置、改文件名标签正则、加订阅规则」做成**待确认草稿**，
+但绝不能自己应用。实现见 [AI助手增强设计.md](AI助手增强设计.md)。
+
+| 层 | 工具 / 接口 | 行为 |
+| --- | --- | --- |
+| 只读 | `settings_search` / `settings_read` / `tag_rules_list` / `regex_test` / `subscription_rules_list` | 查白名单设置、读当前值（密钥拒绝）、看现有规则、用真实规则引擎测样例 |
+| 只读（P1） | `task_status` / `scrape_diagnostics` / `movie_versions` / `ai_actions_list` | 看后台任务、刮削失败原因、多版本推荐与最近变更；都带深链 |
+| 草稿 | `settings_plan` / `tag_rules_plan` / `subscription_rule_plan` / `ai_job_plan` | 写 `ai_actions`（pending），返回 diff / 样例 / 预览；`action` 只放进 SSE `step`，模型看不到 nonce |
+| 执行 | `POST /api/ai/actions/{id}/apply` / `undo` / `cancel` | 前端按钮调用；应用前比对 `before`，过期 / nonce 错误 / 设置已变都拒绝；AI 批次可取消；`accept` 可逐字段应用 |
+| P2 | `regex_test` 多候选 / `cases`；`test-samples` 库内文件名测试；MCP `AVM_MCP_ALLOW_DRAFTS=1`；`tools/agent_eval.py` | 正反例判定、逐字段应用、显式本地样例测试、评测集 |
+
+安全边界：`config_meta` 只登记非密钥白名单；`ai_actions` 不存密钥；正则先过
+`regex_safety`（长度、嵌套量词、可选 `regex` 超时）；删除类操作不提供工具。
+
 ## 9. 变更记录
 
 | 日期 | 变更 |
 | --- | --- |
+| 2026-12-06 | 助手增强 P0：工具注册表拆到 `agent_tools.py`；新增设置 / 正则 / 订阅规则草稿工具；`ai_actions` 表 + 应用 / 撤销 / 取消接口；`config_meta` 白名单与 `regex_safety`；`/tags/rules/test` 支持多样例；前端确认卡 `ResultAction.vue`。模型只能生成草稿，应用由用户点击 |
+| 2026-12-06 | 助手增强 P1：`task_status` / `scrape_diagnostics` / `movie_versions` / `ai_actions_list` 只读工具；`ai_job_plan` + `ai_job_scope.py` 与 HTTP 预览共用范围解析；`ai_actions` 支持 `ai_job` 提交 / 取消；工具深链与 `ResultAction` 任务进度轮询；AI 中心「变更记录」页 |
+| 2026-12-06 | 助手增强 P2：`regex_test` 支持 2–3 个候选与 `cases` 正反例；`tag_rules_plan` 返回 expect/ok；`apply` 支持 `accept` 逐字段应用；`POST /ai/actions/{id}/test-samples` 用库内文件名测试；MCP 草稿工具需 `AVM_MCP_ALLOW_DRAFTS=1`；新增 `tools/agent_eval.py` 20 条评测集 |
 | 2026-10-25 | 内置 **多步 agent**（`app/agent.py` + `POST /api/ai/agent`）：模型可连续调用 `search_movies` / `movie_detail` / `library_stats` / `library_vocab`，0 条时自行换词重试，最后给一句话结论；步数上限 4、工具异常不中断、结果回灌截断 3500 字符；前端按 agent → 单步规划 → 本地条件三级降级，结果卡折叠展示执行步骤。 |
 | 2026-10-25 | 库查询改为 **function calling**：新增 `ai_core.chat_tools`（tools/tool_choice，与 `chat` 同口径的重试与统计），`ai_library` 优先用 `search_movies` / `library_stats` 两个工具，端点不支持时自动回退 JSON 模式；新增 **MCP 服务器** `app/mcp_server.py`（`python run.py mcp`），暴露 `library_vocab` / `search_movies` / `movie_detail` / `library_stats`，`mcp` 为可选依赖（`requirements-mcp.txt`）。 |
 | 2026-10-25 | 问库改为「库字典 + 规划/重规划」：`app/vocab.py` 把真实类型/标签/片商/系列/女优（含数量）拼成字典喂给模型，跨语言对上分类名；`ask_library` 在 0 条时带失败反馈自动重规划一次，结果附 `plan.why` 供界面展示「理解为：…」。修复 `genre`/`tag` 只认单数与 `keywords` 未翻译成 `q` 导致条件被静默丢弃、总是返回全库的问题；新增 `actress_age_min/max`、`like`、`year_min/max` 检索条件。 |

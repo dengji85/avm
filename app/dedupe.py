@@ -28,6 +28,76 @@ def find_exact_duplicates(conn) -> List[Dict[str, Any]]:
     ]
 
 
+def _version_meta(path: str) -> Dict[str, Any]:
+    """按文件名解析单个文件的版本属性（不读视频流）。
+
+    这是「原版 vs LTX / 中字 / 无码 / 4K」对比的数据基础：同一部影片的多条
+    movie_files 可能来自不同压制版本，影片级 resolution 无法区分。
+    """
+    from . import parser, tag_rules
+    try:
+        flags = parser.detect_flags(path)
+        resolution = parser.detect_resolution(path)
+        hits = tag_rules.match_paths([path], folder="")
+        version_tags = [str(h.get("name") or "") for h in hits if h.get("name")]
+    except Exception:
+        flags, resolution, version_tags = {}, "", []
+    has_ltx = any(t in ("LTX破解", "破解") for t in version_tags)
+    has_unc = "无码" in version_tags or bool(flags.get("uncensored"))
+    has_leak = "流出" in version_tags or bool(flags.get("leak"))
+    labels = []
+    if not (has_ltx or has_unc or has_leak):
+        labels.append("original")
+    if has_ltx:
+        labels.append("ltx")
+    if has_unc:
+        labels.append("uncensored")
+    if has_leak:
+        labels.append("leak")
+    if flags.get("subtitle"):
+        labels.append("subtitle")
+    if flags.get("hd4k") or resolution == "2160p":
+        labels.append("4k")
+    if flags.get("vr"):
+        labels.append("vr")
+    return {
+        "resolution": resolution,
+        "flags": flags,
+        "version_tags": version_tags,
+        "labels": labels,
+        "is_original": not (has_ltx or has_unc or has_leak),
+    }
+
+
+def movie_versions(conn, movie_id: int) -> Dict[str, Any]:
+    """单片版本对比：每个本地文件的清晰度、字幕、无码、LTX 与推荐保留项。"""
+    movie = query_one(
+        conn, "SELECT id, code, title FROM movies WHERE id = ?", (movie_id,))
+    if not movie:
+        return {}
+    files = query_all(
+        conn,
+        "SELECT id, path, filename, size, part, missing, "
+        "COALESCE(kind, 'local') AS kind FROM movie_files "
+        "WHERE movie_id = ? ORDER BY missing ASC, part, filename",
+        (movie_id,),
+    )
+    for f in files:
+        if f.get("kind") == "online":
+            continue
+        f.update(_version_meta(str(f.get("path") or "")))
+    local = [f for f in files if f.get("kind") != "online"]
+    best = pick_best(local) if local else None
+    return {
+        "movie_id": int(movie["id"]),
+        "code": movie.get("code") or "",
+        "title": movie.get("title") or "",
+        "files": files,
+        "has_original": any(f.get("is_original") for f in local),
+        "recommended_file_id": int(best["id"]) if best else 0,
+    }
+
+
 def find_version_groups(conn) -> List[Dict[str, Any]]:
     """按番号归组，识别同一作品的不同版本（不同分辨率/压制/字幕/分片）。
 
@@ -42,27 +112,67 @@ def find_version_groups(conn) -> List[Dict[str, Any]]:
         if len(files) < 2:
             continue
         group_mp = _mark_multi_part(files)
+        for f in files:
+            f.update(_version_meta(str(f.get("path") or "")))
+        best = pick_best(files)
         groups.append({"kind": "version", "movie_id": mid, "code": files[0]["code"],
-                       "title": files[0]["title"], "files": files, "multi_part": group_mp})
+                       "title": files[0]["title"], "files": files, "multi_part": group_mp,
+                       "has_original": any(f.get("is_original") for f in files),
+                       "recommended_file_id": int(best["id"]) if best else 0})
     return groups
 
 
 def pick_best(files: List[dict]) -> dict:
-    """在同番号多版本里挑选最佳版：分辨率最高，其次文件最大。"""
+    """在同番号多版本里挑选推荐保留项：疑似原版优先，其次分辨率、字幕、体积。"""
     order = {"": 0, "480p": 1, "720p": 2, "1080p": 3, "1440p": 4, "2160p": 5}
 
     def score(f):
-        return (order.get(f.get("resolution") or "", 0), f.get("size") or 0)
+        return (1 if f.get("is_original") else 0,
+                order.get(f.get("resolution") or "", 0),
+                1 if "subtitle" in (f.get("labels") or []) else 0,
+                f.get("size") or 0)
 
     return max(files, key=score)
+
+
+def resolve_group_checked(conn, kind: str, keep_file_id: int, delete_files: bool = False,
+                          confirm_drop_original: bool = False) -> Dict[str, Any]:
+    """带原版保护的版本清理。
+
+    组内存在疑似原版、而用户选择保留的不是原版时，默认不执行，返回
+    ``requires_confirm``，由前端明确告知「删除后只剩 LTX/去码版」。
+    """
+    row = query_one(conn,
+                    "SELECT f.* FROM movie_files f WHERE f.id = ?",
+                    (keep_file_id,))
+    if not row:
+        return {"ok": False, "reason": "文件不存在"}
+    if kind == "version":
+        others = query_all(conn,
+                           "SELECT * FROM movie_files WHERE movie_id = ? AND id <> ? AND missing = 0 "
+                           "AND COALESCE(kind,'local') <> 'online'",
+                           (row["movie_id"], keep_file_id))
+        keep_meta = _version_meta(str(row["path"]))
+        originals = [o for o in others
+                     if _version_meta(str(o["path"])).get("is_original")]
+        if originals and not keep_meta.get("is_original") and not confirm_drop_original:
+            return {
+                "ok": False,
+                "requires_confirm": True,
+                "reason": "drop_original",
+                "keep_file_id": keep_file_id,
+                "original_files": [{"id": o["id"], "path": o["path"]} for o in originals],
+                "message": "组内存在疑似原版；继续会删除原版，只保留当前版本",
+            }
+    removed = resolve_group(conn, kind, keep_file_id, delete_files)
+    return {"ok": True, "removed": removed}
 
 
 def resolve_group(conn, kind: str, keep_file_id: int, delete_files: bool = False) -> int:
     """保留 keep_file_id 对应文件，删除同组其余文件（标记 missing，或物理删除）。
     返回被移除的文件数。"""
     row = query_one(conn,
-                    "SELECT f.*, m.movie_id AS mid FROM movie_files f "
-                    "JOIN movies m ON m.id = f.movie_id WHERE f.id = ?",
+                    "SELECT f.* FROM movie_files f WHERE f.id = ?",
                     (keep_file_id,))
     if not row:
         return 0

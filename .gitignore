@@ -17,6 +17,7 @@ tools/*
 !tools/build_asr_zip.py
 !tools/build_opencv_zip.py
 !tools/build_ext_bundle.py
+!tools/agent_eval.py
 
 # ----- 构建 / 打包产物 -----
 dist/
@@ -73,6 +74,7 @@ Thumbs.db
 
 # ----- 个人笔记（不入库，仅本地保留） -----
 docs/todo.md
+docs/竞品与用户需求调研.md
 TODO.md
 todo.md
 *.todo.md

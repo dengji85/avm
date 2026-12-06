@@ -19,6 +19,8 @@ import { t } from '../i18n/index.js'
 export function useAiAssistant({ movieId, movie, toast, confirm, onChange }) {
   const ready = ref(false)
   const model = ref('')
+  // cloud / local：管理类请求发给云端模型前要提示一次
+  const kind = ref('')
   const checking = ref(false)
   const probing = ref(false)
   // 后端是否已经加载了 agent 能力：老进程不会返回这个字段，据此提示「重启」
@@ -73,6 +75,7 @@ export function useAiAssistant({ movieId, movie, toast, confirm, onChange }) {
       const r = await aiStatus()
       ready.value = !!r.enabled
       model.value = r.model || ''
+      kind.value = r.kind || ''
       agentOk.value = !!r.agent
     } catch (e) {
       ready.value = false
@@ -596,7 +599,7 @@ export function useAiAssistant({ movieId, movie, toast, confirm, onChange }) {
 
   // 用 reactive 包裹：模板里直接写 ai.ready / ai.hasDraft 就能拿到值（嵌套 ref 不会自动解包）
   return reactive({
-    ready, model, checking, probing, agentOk,
+    ready, model, kind, checking, probing, agentOk,
     plot, plotSource, hasDraft,
     tags, pickedTags,
     subs, aiSubs, hasSubtitles,

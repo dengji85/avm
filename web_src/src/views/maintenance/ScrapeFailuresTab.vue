@@ -56,6 +56,28 @@ function pTitle(p) {
   return bits.join(' · ')
 }
 
+/* 单源重试：只拿这个源去重抓「确实因它失败」的影片，不碰其它源的问题项。 */
+async function retryProvider(p) {
+  if (busy.value) return
+  const codes = items.value
+    .filter((it) => (it.diagnosis.sources || []).some(
+      (s) => s.provider === p.name && s.kind !== 'ok'))
+    .map((it) => it.code)
+    .filter(Boolean)
+  if (!codes.length) { toast(t('maint.phNoFailed'), 'err'); return }
+  if (!confirm(t('maint.phRetryTip', { name: p.label || p.name, n: codes.length }))) return
+  busy.value = true
+  try {
+    await scrapeRetryWithProvider({ provider: p.name, codes })
+    toast(t('maint.failRetrySel') + ` · ${p.name}`, 'ok')
+    await load()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    busy.value = false
+  }
+}
+
 const groupDefs = [
   { key: 'blocked', label: t('maint.failGroupBlocked'), cls: 'red' },
   { key: 'neterr', label: t('maint.failGroupNeterr'), cls: 'orange' },
@@ -136,6 +158,9 @@ onMounted(() => { load(); loadProviders(); loadHealth() })
         <span class="ph-dot"></span>
         <b class="ph-name">{{ p.label }}</b>
         <span class="ph-val">{{ pText(p) }}</span>
+        <button v-if="p.active && p.total" class="ph-retry" :disabled="busy"
+                :title="$t('maint.phRetryBtnTip', { name: p.label || p.name })"
+                @click.stop="retryProvider(p)">↻</button>
       </div>
     </div>
 
@@ -219,6 +244,13 @@ onMounted(() => { load(); loadProviders(); loadHealth() })
 .ph.idle { opacity: .6; }
 .ph-name { font-weight: 600; color: var(--c-text); }
 .ph-val { color: var(--c-text-3); }
+.ph-retry {
+  appearance: none; flex: none; width: 18px; height: 18px; padding: 0;
+  border: 1px solid var(--c-line); border-radius: var(--r-full);
+  background: var(--c-surface); color: var(--c-text-2);
+  font-size: 11px; line-height: 1; cursor: pointer;
+}
+.ph-retry:hover { color: var(--c-primary); border-color: var(--c-primary); }
 
 .grp-cards { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
 .grp {

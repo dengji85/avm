@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""订阅（女优 / 系列）新片提醒：扫描、规则求值、资源候选与入库。
+"""订阅新片提醒：扫描、规则求值、资源候选与入库。
+
+订阅目标除女优 / 系列外，还支持厂牌、站点标签页与关键词搜索页（发现层）；
+候选的可见性统一由规则（过滤层）决定。
 
 分层的理由（见 docs/订阅新片提醒设计.md）：
 
@@ -21,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 
 from . import providers, store
 from .config import DATA_DIR, load_config, outbound_verify_tls
@@ -31,14 +34,25 @@ from .movie_identity import norm_code
 from .proxy import proxies_for
 from .providers.base import NetBlocked, NetError, detect_blocker, _html_title
 
-#: P1 支持的规则类型（二级字段规则留到详情补全落地后再开放）
+#: 订阅规则类型。
+#: include_* = 白名单（存在任一 include 规则时必须命中一条）；
+#: exclude_* = 命中任一即排除。
+#: keyword 保留为历史「排除标题关键词」，新增 include_keyword 表达相反方向，
+#: 避免老配置语义翻转。
 RULE_TYPES = {
     "release_after": "include",
     "release_before": "include",
     "recent_days": "include",
+    "include_keyword": "include",
+    "include_genre": "include",
+    "include_studio": "include",
+    "include_tag": "include",
     "exclude_code": "exclude",
     "code_regex": "exclude",
     "keyword": "exclude",
+    "exclude_genre": "exclude",
+    "exclude_studio": "exclude",
+    "exclude_tag": "exclude",
     "exclude_actress": "exclude",
     "exclude_in_library": "exclude",
     "exclude_watched": "exclude",
@@ -48,7 +62,12 @@ RULE_TYPES = {
 }
 
 _SITES = ("javbus", "javdb", "manual")
-_KINDS = ("actress", "series")
+#: 订阅目标类型：女优 / 系列 / 厂牌 / 站点标签页 / 关键词搜索页。
+#: 后三种是「发现层」扩展：厂牌与站点标签由用户粘贴列表页地址，
+#: 关键词按已启用列表源自动生成搜索地址。
+_KINDS = ("actress", "series", "studio", "tag", "keyword")
+#: 需要用户提供列表页地址的目标类型（站点没有稳定的 ID 规则）
+_MANUAL_URL_KINDS = ("studio", "tag")
 _CODE_RE = re.compile(r"([A-Za-z][A-Za-z0-9]{1,9}-\d{2,5})")
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 #: 系列名里的装饰符 / 括号 / 空白：别名比对时全部抹掉（「～」「●」写法变了也能对上）
@@ -87,6 +106,33 @@ def _values(raw: Any) -> List[str]:
     """规则值：支持换行 / 逗号分隔的多值。"""
     text = str(raw or "")
     return [x.strip() for x in re.split(r"[\n,，;；]+", text) if x.strip()]
+
+
+def _ci_set(items: Any) -> set:
+    """把字符串列表 / 字典列表归一成小写集合，供类型、标签、厂牌匹配。"""
+    if isinstance(items, str):
+        items = [x for x in re.split(r"[,，、;；/|]", items) if x.strip()]
+    out = set()
+    for item in items or []:
+        if isinstance(item, dict):
+            item = item.get("name") or item.get("title") or ""
+        text = str(item or "").strip().casefold()
+        if text:
+            out.add(text)
+    return out
+
+
+def _rule_value_set(rule: Dict[str, Any]) -> set:
+    return _ci_set(_values(rule.get("value")))
+
+
+def _meta_set(meta: Dict[str, Any], key: str) -> set:
+    return _ci_set(meta.get(key) or [])
+
+
+def _meta_studios(meta: Dict[str, Any]) -> set:
+    """厂牌可能写在 studio，也可能写在 publisher（不同站点口径不同）。"""
+    return _ci_set([meta.get("studio"), meta.get("publisher")])
 
 
 def _target_public(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -740,7 +786,7 @@ def _seed_default_rules(conn) -> None:
 def create_target(conn, payload: Dict[str, Any]) -> Dict[str, Any]:
     kind = str(payload.get("kind") or "actress").strip().lower()
     if kind not in _KINDS:
-        raise ValueError("订阅类型只能是 actress / series")
+        raise ValueError("订阅类型只能是 actress / series / studio / tag / keyword")
     name = str(payload.get("name") or "").strip()
     if not name:
         raise ValueError("请填写订阅名称")
@@ -749,8 +795,20 @@ def create_target(conn, payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("站点只能是 javbus / javdb / manual")
     site_id = str(payload.get("site_id") or "").strip()
     page_url = str(payload.get("page_url") or "").strip()
+    # 厂牌 / 站点标签没有稳定的 ID 规则，必须由用户粘贴列表页地址
+    if kind in _MANUAL_URL_KINDS and not page_url:
+        raise ValueError("厂牌 / 站点标签订阅请粘贴列表页地址")
+    # 关键词订阅：按已启用列表源的顺序自动生成站内搜索地址
+    if kind == "keyword" and not page_url and not site_id:
+        preferred = site if site in _LIST_SITES else ""
+        site, page_url = _auto_source(load_config(), kind, name, preferred=preferred)
     if not site_id and not page_url:
         raise ValueError("请填写站内 ID 或页面地址，否则没有可扫描的列表页")
+    # 只有女优 / 系列才认站内 ID；其余类型统一走页面地址，避免被 provider 当成系列页
+    if kind not in ("actress", "series"):
+        site_id = ""
+    if not site and page_url:
+        site = _site_from_url(page_url)
     if not site:
         site = "manual" if page_url else ""
     # 基线：显式传 baseline_at 时按传入值（可为空 = 不按日期截断）；
@@ -831,19 +889,38 @@ def _search_name(kind: str, name: str) -> str:
     return _SERIES_PAREN_RE.sub("", s).strip() or s
 
 
-def _auto_source(cfg: Dict[str, Any], kind: str, name: str) -> Tuple[str, str]:
+def _search_url(site: str, base: str, kind: str, name: str) -> str:
+    """站点搜索页地址：女优 / 系列 / 关键词走各自的搜索入口。"""
+    q = quote(name, safe="")
+    if site == "javbus":
+        # JavBus 女优搜索是 /searchstar/，系列与关键词都用普通搜索
+        if kind == "actress":
+            return "%s/searchstar/%s" % (base, q)
+        return "%s/search/%s" % (base, q)
+    # JavDB 用 f 区分搜索范围；关键词不限范围，避免漏掉非演员 / 非系列的条目
+    f = "actor" if kind == "actress" else ("series" if kind == "series" else "all")
+    return "%s/search?q=%s&f=%s" % (base, q, f)
+
+
+def _auto_source(cfg: Dict[str, Any], kind: str, name: str,
+                 preferred: str = "") -> Tuple[str, str]:
     """按设置里已启用的列表源挑一个站点，并用搜索页地址作为扫描入口。
 
     库里只有女优 / 系列的名字，没有站点内部 ID；用站内搜索页代替详情页，
     这样用户不需要手动查 ID，新增订阅也不需要额外维护映射。
+    关键词订阅同样走这里自动生成搜索地址。
     """
     scfg = cfg.get("scraper") or {}
     order = [str(x) for x in (scfg.get("order") or [])]
     sites = [s for s in order if s in _LIST_SITES]
     sites += [s for s in _LIST_SITES if s not in sites]
-    preferred = str((cfg.get("subscription") or {}).get("preferred_site") or "").strip().lower()
+    preferred = str(preferred or "").strip().lower()
     if preferred in _LIST_SITES:
         sites = [preferred] + [s for s in sites if s != preferred]
+    else:
+        chosen = str((cfg.get("subscription") or {}).get("preferred_site") or "").strip().lower()
+        if chosen in _LIST_SITES:
+            sites = [chosen] + [s for s in sites if s != chosen]
     for site in sites:
         cls = providers.REGISTRY.get(site)
         if not cls:
@@ -857,15 +934,31 @@ def _auto_source(cfg: Dict[str, Any], kind: str, name: str) -> Tuple[str, str]:
         base = str(getattr(inst, "base_url", "") or "").rstrip("/")
         if not base:
             continue
-        q = quote(_search_name(kind, name), safe="")
-        if site == "javbus":
-            # JavBus 女优搜索是 /searchstar/，系列没有独立搜索页，退回关键词搜索
-            url = ("%s/searchstar/%s" % (base, q)) if kind == "actress" \
-                else ("%s/search/%s" % (base, q))
-        else:
-            url = "%s/search?q=%s&f=%s" % (base, q, "actor" if kind == "actress" else "series")
-        return site, url
+        return site, _search_url(site, base, kind, _search_name(kind, name))
     raise ValueError("没有可用的列表站点，请先在 设置 → 刮削 里启用 JavBus 或 JavDB")
+
+
+def _site_from_url(url: str) -> str:
+    """按页面地址识别站点：命中已配置列表源的域名就用该源的解析器，否则 manual。"""
+    try:
+        host = urlsplit(str(url or "").strip()).netloc.lower()
+    except ValueError:
+        return "manual"
+    if not host:
+        return "manual"
+    cfg = load_config()
+    for site in _LIST_SITES:
+        cls = providers.REGISTRY.get(site)
+        if not cls:
+            continue
+        try:
+            base = str(getattr(cls(cfg), "base_url", "") or "")
+        except Exception:  # noqa: BLE001 单站初始化失败不影响识别
+            continue
+        base_host = urlsplit(base).netloc.lower()
+        if base_host and (host == base_host or host.endswith("." + base_host)):
+            return site
+    return "manual"
 
 
 def library_options(conn, kind: str = "actress", q: str = "", limit: int = 60,
@@ -873,8 +966,8 @@ def library_options(conn, kind: str = "actress", q: str = "", limit: int = 60,
                     subscribed_only: bool = False) -> List[Dict[str, Any]]:
     """库内可订阅的候选（女优 / 系列），带上「是否已订阅」供前端置灰。"""
     kind = str(kind or "actress").strip().lower()
-    if kind not in _KINDS:
-        raise ValueError("订阅类型只能是 actress / series")
+    if kind not in ("actress", "series"):
+        raise ValueError("库内候选只支持女优 / 系列")
     limit = max(1, min(_int(limit, 60), 200))
     text = str(q or "").strip()
     subscribed: Dict[Tuple[str, str], int] = {
@@ -995,8 +1088,8 @@ def _library_codes(conn, codes: List[str]) -> set:
 def create_target_from_library(conn, cfg: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     """从库内的女优 / 系列直接建订阅目标：站点与扫描地址自动生成。"""
     kind = str(payload.get("kind") or "actress").strip().lower()
-    if kind not in _KINDS:
-        raise ValueError("订阅类型只能是 actress / series")
+    if kind not in ("actress", "series"):
+        raise ValueError("从库中添加只支持女优 / 系列")
     name = str(payload.get("name") or "").strip()
     if not name:
         raise ValueError("请选择库中的女优或系列")
@@ -1082,6 +1175,10 @@ def _validate_rule(payload: Dict[str, Any]) -> Dict[str, Any]:
             re.compile(value)
         except re.error as e:
             raise ValueError("正则表达式无效：%s" % e) from e
+        from .regex_safety import check_pattern
+        chk = check_pattern(value)
+        if not chk["ok"]:
+            raise ValueError(chk["error"])
     if rule_type == "recent_days" and _int(value, 0) < 0:
         raise ValueError("天数不能为负数")
     for t in ("release_after", "release_before"):
@@ -1149,6 +1246,10 @@ def _compile_rules(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict, Dict]:
             continue
         t = r.get("rule_type") or ""
         if t not in RULE_TYPES:
+            continue
+        # 内容白名单的空值没有意义，留在库里只会把所有作品挡掉
+        if t in ("include_keyword", "include_genre", "include_studio", "include_tag") \
+                and not _values(r.get("value")):
             continue
         compiled = dict(r)
         if t == "code_regex":
@@ -1232,6 +1333,19 @@ def _eval_one(finding: Dict[str, Any], target: Dict[str, Any], rules: Dict[str, 
                         hit = True
                     elif release and release >= (date.today() - timedelta(days=days)).isoformat():
                         hit = True
+                elif t == "include_keyword":
+                    low = title.casefold()
+                    if any(v in low for v in _rule_value_set(rule)):
+                        hit = True
+                elif t == "include_genre":
+                    if _meta_set(meta, "genres") & _rule_value_set(rule):
+                        hit = True
+                elif t == "include_tag":
+                    if _meta_set(meta, "tags") & _rule_value_set(rule):
+                        hit = True
+                elif t == "include_studio":
+                    if _meta_studios(meta) & _rule_value_set(rule):
+                        hit = True
         if not hit:
             reasons.append("not_included")
 
@@ -1251,6 +1365,15 @@ def _eval_one(finding: Dict[str, Any], target: Dict[str, Any], rules: Dict[str, 
             elif t == "keyword":
                 low = title.lower()
                 if any(v.lower() in low for v in _values(rule.get("value")) if v):
+                    reasons.append(t)
+            elif t == "exclude_genre":
+                if _meta_set(meta, "genres") & _rule_value_set(rule):
+                    reasons.append(t)
+            elif t == "exclude_tag":
+                if _meta_set(meta, "tags") & _rule_value_set(rule):
+                    reasons.append(t)
+            elif t == "exclude_studio":
+                if _meta_studios(meta) & _rule_value_set(rule):
                     reasons.append(t)
             elif t == "exclude_actress":
                 names = {str(x).strip() for x in (meta.get("actresses") or [])}
@@ -1298,17 +1421,26 @@ def _targets_by_finding(conn, finding_ids: List[int]) -> Dict[int, List[Dict[str
 
 def _evaluate_rows(conn, rows: List[Dict[str, Any]], cfg: Dict[str, Any],
                    extra_rules: Optional[List[Dict[str, Any]]] = None,
-                   only_target_id: Optional[int] = None) -> Dict[int, Dict[str, Any]]:
-    """对一批发现做规则求值，返回 {finding_id: {visible, reasons, target_names}}。"""
+                   only_target_id: Optional[int] = None,
+                   rule_rows_override: Optional[List[Dict[str, Any]]] = None
+                   ) -> Dict[int, Dict[str, Any]]:
+    """对一批发现做规则求值，返回 {finding_id: {visible, reasons, target_names}}。
+
+    ``rule_rows_override`` 用于「改规则前先预览」：传入包含草稿规则在内的
+    完整规则行，避免把草稿当额外规则叠加导致预览失真。
+    """
     if not rows:
         return {}
     scfg = cfg.get("subscription") or {}
     unknown_policy = str(scfg.get("unknown_date_policy") or "keep")
     ids = [int(r["id"]) for r in rows]
     with_targets = _targets_by_finding(conn, ids)
-    rule_rows = query_all(conn, "SELECT * FROM subscription_rules WHERE enabled = 1")
-    if extra_rules:
-        rule_rows = [r for r in rule_rows if r.get("target_id") is None] + extra_rules
+    if rule_rows_override is not None:
+        rule_rows = rule_rows_override
+    else:
+        rule_rows = query_all(conn, "SELECT * FROM subscription_rules WHERE enabled = 1")
+        if extra_rules:
+            rule_rows = [r for r in rule_rows if r.get("target_id") is None] + extra_rules
     global_map, target_map = _compile_rules(rule_rows)
     in_lib, watched = _load_derived(conn, [r.get("code_norm") or "" for r in rows])
     # 目标一次预载，避免每条发现都回查目标表（列表页 200 条 × N 目标会很痛）
@@ -1714,6 +1846,79 @@ def preview_rules(conn, payload: Dict[str, Any]) -> Dict[str, Any]:
             "unknown": unknown, "blocked": blocked,
             "reasons": [{"rule": k, "count": v}
                         for k, v in sorted(reasons.items(), key=lambda x: -x[1])]}
+
+
+def preview_rule_change(conn, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """预览「新增 / 修改一条订阅规则」对现有发现的影响。
+
+    与 ``preview_rules`` 的 extra_rules 不同：这里把草稿规则替换进完整规则表，
+    修改已有规则时预览的是替换后的结果，而不是「旧规则 + 新规则」叠加。
+    """
+    cfg = load_config()
+    rule_id = payload.get("rule_id")
+    raw = payload.get("rule")
+    if not isinstance(raw, dict):
+        raise ValueError("rule 必须是对象")
+    old = None
+    if rule_id is not None:
+        old = query_one(conn, "SELECT * FROM subscription_rules WHERE id = ?", (int(rule_id),))
+        if not old:
+            raise KeyError("规则不存在")
+    # 修改时允许只传 enabled；规则类型 / 值沿用旧行，再校验合并后的结果
+    merged = {**old, **raw} if old else dict(raw)
+    item = _validate_rule(merged)
+    target_id = merged.get("target_id")
+    if target_id is not None:
+        target_id = int(target_id)
+        if not get_target(conn, target_id):
+            raise KeyError("订阅目标不存在")
+    enabled = _bool(merged.get("enabled", 1))
+    new_row = {
+        "id": int(rule_id) if rule_id is not None else -1,
+        "target_id": target_id,
+        "rule_type": item["rule_type"],
+        "op": RULE_TYPES[item["rule_type"]],
+        "value": item["value"],
+        "enabled": 1 if enabled else 0,
+    }
+    rows = query_all(conn, "SELECT * FROM subscription_rules")
+    if rule_id is not None:
+        rows = [r for r in rows if int(r.get("id") or 0) != int(rule_id)] + [new_row]
+    else:
+        rows.append(new_row)
+    findings = query_all(conn, "SELECT * FROM subscription_findings "
+                               "ORDER BY release_date DESC, id DESC LIMIT 2000")
+    evals = _evaluate_rows(conn, findings, cfg, rule_rows_override=rows,
+                           only_target_id=target_id)
+    reasons: Dict[str, int] = {}
+    visible = filtered = unknown = 0
+    blocked: List[Dict[str, Any]] = []
+    for r in findings:
+        ev = evals.get(int(r["id"])) or {}
+        if not r.get("release_date"):
+            unknown += 1
+        if ev.get("visible"):
+            visible += 1
+        else:
+            filtered += 1
+            why = ev.get("reasons") or ["no_target"]
+            for reason in why:
+                reasons[reason] = reasons.get(reason, 0) + 1
+            if len(blocked) < 12:
+                blocked.append({
+                    "id": int(r["id"]),
+                    "code": r.get("code") or "",
+                    "title": r.get("title") or "",
+                    "release_date": r.get("release_date") or "",
+                    "cover": r.get("cover") or "",
+                    "reasons": why,
+                })
+    return {"total": len(findings), "visible": visible, "filtered": filtered,
+            "unknown": unknown, "blocked": blocked,
+            "reasons": [{"rule": k, "count": v}
+                        for k, v in sorted(reasons.items(), key=lambda x: -x[1])],
+            "rule": {"rule_id": int(rule_id) if rule_id is not None else None,
+                     **new_row}}
 
 
 # ------------------------------------------------------------------ 扫描

@@ -186,6 +186,9 @@ export const startSession = (id, body = {}) => post(`/movies/${id}/session/start
 export const updateSession = (id, sid, body = {}) => post(`/movies/${id}/session/${sid}/update`, body)
 export const endSession = (id, sid, body = {}) => post(`/movies/${id}/session/${sid}/end`, body)
 export const scrapeOne = (id, body = {}) => post(`/movies/${id}/scrape`, body)
+export const scrapePreview = (id, body = {}) => post(`/movies/${id}/scrape/preview`, body)
+export const scrapeApply = (id, body = {}) => post(`/movies/${id}/scrape/apply`, body)
+export const updateFieldLocks = (id, locks) => put(`/movies/${id}/locks`, { locks })
 export const exportNfo = (id, body = {}) => post(`/movies/${id}/nfo`, body)
 /* 批量导出 NFO/封面到影片目录（给 Emby / Jellyfin 用），后台任务 + 轮询 */
 export const exportNfoBatch = (body = {}) => post('/nfo/export', body)
@@ -280,9 +283,15 @@ export const initTags = (kind = 'meta', backfillOrigin = true) =>
   post('/tags/init', { kind, backfill_origin: backfillOrigin })
 /* 待整理：疑似重复分组 / 疑似化名 / 未分类 */
 export const tagReview = () => get('/tags/review')
+/* 文件名标签内置规则及当前生效值（设置页编辑用） */
+export const tagRules = () => get('/tags/rules')
+export const saveTagRules = (body) => put('/tags/rules', body)
+export const testTagRules = (body) => post('/tags/rules/test', body)
 /* 批量合并到目标标签 */
 export const mergeTags = (sourceIds, targetId) =>
   post('/tags/merge', { source_ids: sourceIds, target_id: targetId })
+/* 撤销最近一次（或指定）标签合并 */
+export const undoMergeTags = (logId = 0) => post('/tags/merge/undo', { log_id: logId })
 /* 批量隐藏 / 恢复标签（只影响展示） */
 export const hideTags = (ids, hidden = true) => post('/tags/hide', { ids, hidden })
 /* 本片标签固定（locked）或忽略（suppressed）：忽略后自动流程不再加回 */
@@ -293,6 +302,12 @@ export const derivedTagsStatus = () => get('/tags/rebuild-derived/status')
 export const cancelDerivedTags = () => post('/tags/rebuild-derived/cancel', {})
 /* AI 建议转正：新标签以 source='ai' 入库（供后期批量清理）；返回更新后的影片详情 */
 export const aiPromoteTags = (movieId, names) => post(`/movies/${movieId}/tags/ai-promote`, { names })
+/* AI 批量标签：待审阅 / 忽略 / 批量转正 / 撤销 */
+export const aiTagsPending = (limit = 100, offset = 0) =>
+  get('/ai/tags/pending', { limit, offset })
+export const aiTagsReject = (movieId, names) => post('/ai/tags/reject', { movie_id: movieId, names })
+export const aiTagsPromote = (items) => post('/ai/tags/promote', { items })
+export const aiTagsUndo = (opId = '') => post('/ai/tags/undo', { op_id: opId })
 export const cleanupTags = (source) => post('/tags/cleanup', { source })
 /* 组件自检：真实验证可用性（ffmpeg 跑 -version / 依赖 import / 模型文件核对） */
 export const extSelftest = (cid) => post(`/ext/${cid}/selftest`, {})
@@ -313,6 +328,7 @@ export const getSoftwareStorage = () => get('/storage/software')
 export const cleanSoftwareStorage = (targets) => post('/storage/software/clean', { targets })
 export const getDedup = () => get('/dedup')
 export const resolveDedup = (body) => post('/dedup/resolve', body)
+export const movieVersions = (id) => get(`/movies/${id}/versions`)
 export const getQuality = () => get('/quality')
 export const cacheAvatars = () => post('/media/cache-avatars', {})
 export const fillActressAvatars = () => post('/actresses/cache-avatars', {})
@@ -491,6 +507,15 @@ export const aiSearchIntent = (query) => post('/ai/search-intent', { query })
 export const aiLibraryQa = (question, history = []) => post('/ai/library-qa', { question, history })
 /* 内置 agent：多步工具调用（查库字典 → 检索 → 换词重试 → 结论），返回 items/rows/steps */
 export const aiAgent = (question) => post('/ai/agent', { question })
+/* AI 助手待确认变更：模型只生成草稿，应用 / 撤销由这里的前端按钮触发 */
+export const aiActionList = (params = {}) => get('/ai/actions', params)
+export const aiActionGet = (id) => get(`/ai/actions/${id}`)
+export const aiActionApply = (id, nonce, accept = null) =>
+  post(`/ai/actions/${id}/apply`, accept ? { nonce, accept } : { nonce })
+export const aiActionTestSamples = (id, limit = 20) =>
+  post(`/ai/actions/${id}/test-samples`, { limit })
+export const aiActionUndo = (id) => post(`/ai/actions/${id}/undo`)
+export const aiActionCancel = (id) => post(`/ai/actions/${id}/cancel`)
 export const aiWebsearchStatus = () => get('/ai/websearch/status')
 export const aiWebsearchCheck = (query) => post('/ai/websearch/check', { query })
 
@@ -500,11 +525,12 @@ export const aiWebsearchCheck = (query) => post('/ai/websearch/check', { query }
  * 用 fetch + ReadableStream 而不是 EventSource——EventSource 只能 GET，发不了问题。
  * 返回 done 事件的载荷；onEvent 会收到所有事件（step / delta / answer / done）。
  */
-export async function aiAgentStream(question, onEvent, movie = null, history = []) {
+export async function aiAgentStream(question, onEvent, movie = null, history = [], signal = null) {
   const res = await fetch(API + '/ai/agent/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question, ...(movie ? { movie } : {}), history }),
+    signal,
   })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`

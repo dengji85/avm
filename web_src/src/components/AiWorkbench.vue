@@ -19,6 +19,7 @@ import ResultAsk from './assistant/ResultAsk.vue'
 import ResultSimilar from './assistant/ResultSimilar.vue'
 import ResultInfo from './assistant/ResultInfo.vue'
 import ResultLibrary from './assistant/ResultLibrary.vue'
+import ResultAction from './assistant/ResultAction.vue'
 
 const chat = ws.chat
 const ai = ws.ai
@@ -33,6 +34,7 @@ const CARDS = {
   similar: ResultSimilar,
   info: ResultInfo,
   library: ResultLibrary,
+  action: ResultAction,
 }
 
 const tagCount = computed(() => ((movie.value && movie.value.tags) || []).length)
@@ -124,6 +126,11 @@ const winStyle = computed(() => {
 /* ---------------- 交互 ---------------- */
 function goAiCenter() {
   ws.openAiCenter()
+}
+
+/** 「看看助手能做什么」：跳到 AI 中心的助手能力清单 */
+function goAssistantHelp() {
+  ws.openAiCenter('assistant')
 }
 
 /** 复制文本：剪贴板 API 不可用时（http 访问 / 旧浏览器）退回 execCommand */
@@ -280,9 +287,36 @@ onBeforeUnmount(() => {
                 {{ ai.hasSubtitles ? $t('ai.chat.factSubs', { n: ai.subs.tracks.length }) : $t('ai.chat.factNoSubs') }}
               </span>
             </p>
+            <!-- 主动摘要：打开面板先给一眼库况，不用先问一句 -->
+            <div v-if="!movie && chat.digest.ready" class="asst-digest">
+              <p class="asst-digest-title">{{ $t('ai.chat.digestTitle') }}</p>
+              <p class="asst-hint">
+                {{ $t('ai.chat.digestLine', {
+                  total: chat.digest.total,
+                  cover: chat.digest.noCover,
+                  plot: chat.digest.noPlot,
+                }) }}
+              </p>
+              <div class="asst-actions">
+                <button class="btn tiny ghost" @click="chat.digestAction('nocover')">
+                  {{ $t('ai.chat.digestNocover') }}
+                </button>
+                <button class="btn tiny ghost" @click="chat.digestAction('health')">
+                  {{ $t('ai.chat.digestHealth') }}
+                </button>
+                <button class="btn tiny ghost" @click="chat.digestScrape()">
+                  {{ $t('ai.chat.digestScrape') }}
+                </button>
+              </div>
+            </div>
             <p v-if="!ai.ready && !ai.checking" class="asst-note">{{ $t('ai.chat.notReadyChip') }}</p>
             <!-- 后端是旧进程时，前端所有新能力都会静默降级——必须明确说出来 -->
             <p v-else-if="!ai.agentOk" class="asst-note">{{ $t('ai.chat.backendOld') }}</p>
+            <!-- 管理能力藏在自然语言后面，用户不容易发现；在空态里明确说一次 -->
+            <div v-if="!movie" class="asst-manage-hint">
+              <p>{{ $t('ai.chat.manageHint') }}</p>
+              <button class="asst-link" @click="goAssistantHelp">{{ $t('ai.chat.manageMore') }} →</button>
+            </div>
           </div>
 
           <template v-for="m in chat.messages" :key="m.id">
@@ -312,6 +346,11 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="asst-composer">
+          <!-- 记住的找片偏好放在输入区上方：聊到一半也能随时清掉 -->
+          <div v-if="chat.hasPrefs" class="asst-pref-line">
+            <span>{{ $t('ai.chat.prefLine', { what: chat.prefText }) }}</span>
+            <button class="asst-link" @click="chat.clearPrefs()">{{ $t('ai.chat.prefClear') }}</button>
+          </div>
           <div v-if="!chat.busy" class="asst-chips">
             <button v-for="c in chat.quickChips" :key="c.label" class="asst-chip" @click="chat.runChip(c)">
               {{ c.label }}
@@ -323,9 +362,11 @@ onBeforeUnmount(() => {
               v-model="chat.input"
               class="asst-input"
               :placeholder="$t('ai.chat.ph')"
-              :disabled="chat.busy"
             />
-            <button class="btn tiny primary" type="submit" :disabled="chat.busy || !chat.input.trim()">
+            <button v-if="chat.canStop" class="btn tiny ghost" type="button" @click="chat.stop">
+              {{ $t('ai.chat.stop') }}
+            </button>
+            <button v-else class="btn tiny primary" type="submit" :disabled="chat.busy || !chat.input.trim()">
               {{ $t('ai.chat.send') }}
             </button>
           </form>

@@ -14,6 +14,9 @@ _INITIALIZED = False
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
+-- WAL 下 NORMAL 已能保证库不损坏，只在掉电时可能丢最后几次提交；
+-- 换来的是每次提交不再强制 fsync，批量写入（扫描 / 标签 / 刮削）快很多。
+PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS movies (
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS movies (
     folder          TEXT    DEFAULT '',
     scraped_at      TEXT    DEFAULT '',
     scrape_source   TEXT    DEFAULT '',
+    field_locks     TEXT    DEFAULT '{}',       -- 字段锁 JSON：{"title":1,...}，锁定后刮削不覆盖
     note            TEXT    DEFAULT '',
     -- 片头 / 片尾跳过点（秒）：播放器里一键标记，播放时自动跳过
     skip_intro      REAL    DEFAULT 0,
@@ -98,6 +102,9 @@ CREATE TABLE IF NOT EXISTS tags (
     text_color TEXT DEFAULT '',
     style TEXT DEFAULT '',
     description TEXT DEFAULT '',
+    group_name TEXT DEFAULT '',
+    parent_id INTEGER DEFAULT NULL,
+    sort INTEGER DEFAULT 0,
     hidden INTEGER DEFAULT 0
 );
 
@@ -344,6 +351,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE movies ADD COLUMN embed_sub_zh_kind TEXT DEFAULT ''")
     if "embed_sub_langs" not in movie_cols:
         conn.execute("ALTER TABLE movies ADD COLUMN embed_sub_langs TEXT DEFAULT ''")
+    # 字段锁：用户认为某字段已经是对的，后续刮削（含强制刮削）一律不覆盖。
+    # 存 JSON 而不是逐字段布尔列，新增可锁字段时无需再迁移。
+    if "field_locks" not in movie_cols:
+        conn.execute("ALTER TABLE movies ADD COLUMN field_locks TEXT DEFAULT '{}'")
     # 简介来源：'' = 抓取/人工，ai-subtitle = 基于字幕生成，ai-meta = 基于元数据生成
     if "plot_source" not in movie_cols:
         conn.execute("ALTER TABLE movies ADD COLUMN plot_source TEXT DEFAULT ''")
@@ -378,6 +389,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("text_color", "TEXT DEFAULT ''"),
         ("style", "TEXT DEFAULT ''"),
         ("description", "TEXT DEFAULT ''"),
+        ("group_name", "TEXT DEFAULT ''"),
+        ("parent_id", "INTEGER DEFAULT NULL"),
+        ("sort", "INTEGER DEFAULT 0"),
         ("hidden", "INTEGER DEFAULT 0"),
     ):
         if _col not in tag_cols:
@@ -401,6 +415,27 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE movie_tag ADD COLUMN {_col} {_ddl}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_tag_tag ON movie_tag(tag_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tags_kind ON tags(kind)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tags_group ON tags(group_name)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent_id)")
+    # 标签合并快照：合并前记录涉及的标签行与影片关联，供「撤销」原样恢复。
+    # 只保留最近若干次；快照是 JSON，不影响正常查询。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS tag_merge_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "summary TEXT DEFAULT '{}', snapshot TEXT DEFAULT '{}')")
+    # AI 标签转正记录：每次批量/单条转正记一行，供「撤销」只移除 AI 来源而不伤人工标签。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_tag_promotions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "op_id TEXT NOT NULL, "
+        "movie_id INTEGER NOT NULL, "
+        "tag_id INTEGER NOT NULL, "
+        "tag_name TEXT DEFAULT '', "
+        "created_tag INTEGER DEFAULT 0, "
+        "previous_tags_ai TEXT DEFAULT '', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_tag_op ON ai_tag_promotions(op_id, id)")
     # 一次性迁移：旧版 avwiki 把标题话题 / 化名写进 tags（source 为空），
     # 它们不是官方元数据，归到 topic（标题话题），避免和 JavBus 类型或手动标签混淆。
     # 只处理「全部关联都是无置信度的 scraper 来源」的历史标签：这是旧版初始化留下的
@@ -476,6 +511,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "term TEXT NOT NULL, translation TEXT NOT NULL, kind TEXT DEFAULT 'term', "
         "lang TEXT DEFAULT '')")
+    # AI 助手的待确认变更 / 审计：设置、标签规则、订阅规则等草稿先落这里，
+    # 用户在界面上点「应用」才执行；撤销与过期都靠这张表追溯。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_actions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "expires_at TEXT DEFAULT '', "
+        "kind TEXT NOT NULL DEFAULT '', title TEXT DEFAULT '', reason TEXT DEFAULT '', "
+        "patch_json TEXT DEFAULT '{}', before_json TEXT DEFAULT '{}', "
+        "diff_json TEXT DEFAULT '[]', meta_json TEXT DEFAULT '{}', "
+        "result_json TEXT DEFAULT '{}', warnings_json TEXT DEFAULT '[]', risk TEXT DEFAULT 'low', "
+        "requires_restart INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', "
+        "nonce TEXT DEFAULT '', session_id TEXT DEFAULT '', "
+        "applied_at TEXT DEFAULT '', reverted_at TEXT DEFAULT '', error TEXT DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_aiactions_status ON ai_actions(status, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_aiactions_created ON ai_actions(created_at)")
     # 观看历史 / 分段记录（A+B 档）
     conn.execute(
         "CREATE TABLE IF NOT EXISTS watch_sessions ("
@@ -789,6 +840,8 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
+    # synchronous 是「每连接」设置，不会随建库脚本持久化，必须每条连接都设置
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 

@@ -8,7 +8,8 @@ import { t } from '../i18n/index.js'
 import {
   listTags, renameTag, deleteTag, updateTag, classifyTags, initTags, cleanupTags,
   rebuildDerivedTags, derivedTagsStatus, cancelDerivedTags,
-  tagReview, mergeTags, hideTags,
+  tagReview, mergeTags, undoMergeTags, hideTags,
+  aiTagsPending, aiTagsReject, aiTagsPromote, aiTagsUndo,
 } from '../api.js'
 import { toast, confirmDialog } from '../utils.js'
 
@@ -21,7 +22,7 @@ const emit = defineEmits(['close', 'changed'])
 const KINDS = ['meta', 'topic', 'custom', 'derived', 'ai', '']
 const SOURCE_TABS = ['all', 'meta', 'topic', 'custom', 'derived', 'ai', 'unknown']
 const TAB_LABEL = {
-  review: 'tags.tabReview', hidden: 'tags.tabHidden',
+  review: 'tags.tabReview', hidden: 'tags.tabHidden', ai_pending: 'tags.tabAiPending',
   all: 'tags.tabAll', meta: 'tags.tabMeta', topic: 'tags.tabTopic',
   custom: 'tags.tabCustom', derived: 'tags.tabDerived', ai: 'tags.tabAi',
   unknown: 'tags.tabUnknown',
@@ -43,19 +44,32 @@ const COLORS = [
 ]
 
 const tags = ref([])
-const reviewData = ref({ duplicates: [], aliases: [], unclassified: [], hidden: 0 })
+const reviewData = ref({
+  duplicates: [], aliases: [], unclassified: [],
+  no_description: [], no_group: [], last_merge: null, hidden: 0,
+})
 const loading = ref(false)
 const busy = ref(false)
 const tab = ref('all')
 const q = ref('')
 const sort = ref('usage')
 const selected = ref([])
+const treeMode = ref(false)
+const infoParent = ref(0)
+const groupFilter = ref('')
 const kindMenuId = ref(0)
 const colorMenuId = ref(0)
 const customHex = ref('#3b82f6')
 const renamingId = ref(0)
 const renameFrom = ref('')
 const renameText = ref('')
+const infoEditId = ref(0)
+const infoDesc = ref('')
+const infoGroup = ref('')
+const aiPending = ref({ items: [], total: 0 })
+const aiLoading = ref(false)
+const aiBusy = ref(false)
+const aiPicked = reactive({})
 const bulkKindOpen = ref(false)
 const mergeOpen = ref(false)
 const mergeTargetId = ref(0)
@@ -87,7 +101,63 @@ function contrastText(hex) {
 }
 
 const visibleTags = computed(() => tags.value.filter((tag) => !tag.hidden))
+const groupNames = computed(() => {
+  const names = new Set()
+  for (const tag of visibleTags.value) {
+    if (tag.group_name) names.add(tag.group_name)
+  }
+  return [...names].sort((a, b) => String(a).localeCompare(String(b), 'zh-Hans-CN'))
+})
 const hiddenCount = computed(() => tags.value.length - visibleTags.value.length)
+const tagTree = computed(() => {
+  const byId = new Map()
+  for (const tag of tags.value) byId.set(tag.id, { ...tag, children: [] })
+  const roots = []
+  for (const node of byId.values()) {
+    const parent = node.parent_id ? byId.get(node.parent_id) : null
+    if (parent && parent.id !== node.id) parent.children.push(node)
+    else roots.push(node)
+  }
+  const cmp = (a, b) => (a.sort || 0) - (b.sort || 0)
+    || String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN')
+  roots.sort(cmp)
+  const depth = new Map()
+  const flat = []
+  const seen = new Set()
+  const walk = (node, d) => {
+    if (seen.has(node.id)) return
+    seen.add(node.id)
+    depth.set(node.id, Math.min(d, 2))
+    flat.push(node)
+    node.children.sort(cmp)
+    node.children.forEach((child) => walk(child, d + 1))
+  }
+  roots.forEach((root) => walk(root, 0))
+  // 环 / 孤儿兜底：父链异常的历史数据也不能从列表里消失
+  for (const node of byId.values()) {
+    if (!seen.has(node.id)) { node.children = []; walk(node, 0) }
+  }
+  return { flat, depth }
+})
+const treeIndex = computed(() => new Map(tagTree.value.flat.map((tag, i) => [tag.id, i])))
+const depthOf = (tag) => tagTree.value.depth.get(tag.id) || 0
+function descendantsOf(id) {
+  const out = new Set()
+  const root = tagTree.value.flat.find((tag) => tag.id === id)
+  const walk = (node) => {
+    for (const child of node.children || []) {
+      if (!out.has(child.id)) { out.add(child.id); walk(child) }
+    }
+  }
+  if (root) walk(root)
+  return out
+}
+const parentOptions = computed(() => {
+  if (!infoEditId.value) return []
+  const blocked = descendantsOf(infoEditId.value)
+  blocked.add(infoEditId.value)
+  return tagTree.value.flat.filter((tag) => !blocked.has(tag.id) && depthOf(tag) < 2)
+})
 const counts = computed(() => {
   const out = { all: visibleTags.value.length, meta: 0, topic: 0, custom: 0,
     derived: 0, ai: 0, unknown: 0, hidden: hiddenCount.value }
@@ -109,11 +179,20 @@ const filtered = computed(() => {
     ? tags.value.filter((tag) => tag.hidden)
     : visibleTags.value
   const list = base.filter((tag) => {
-    if (needle && !String(tag.name || '').toLowerCase().includes(needle)) return false
+    if (groupFilter.value && (tag.group_name || '') !== groupFilter.value) return false
+    if (needle) {
+      const hay = [tag.name, tag.description, tag.group_name].join(' ').toLowerCase()
+      if (!hay.includes(needle)) return false
+    }
     if (tab.value === 'hidden' || tab.value === 'all') return true
     return (kindOf(tag) || 'unknown') === tab.value
   })
   return [...list].sort((a, b) => {
+    if (treeMode.value && !needle) {
+      const ai = treeIndex.value.get(a.id) ?? 9999
+      const bi = treeIndex.value.get(b.id) ?? 9999
+      if (ai !== bi) return ai - bi
+    }
     if (sort.value === 'name') {
       return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN')
     }
@@ -161,6 +240,87 @@ function changed() { emit('changed') }
 async function afterChange() {
   await load()
   changed()
+}
+
+/* ---------- AI 待审阅标签 ---------- */
+async function loadAiPending() {
+  aiLoading.value = true
+  try {
+    aiPending.value = await aiTagsPending(100, 0)
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    aiLoading.value = false
+  }
+}
+function aiKey(item, name) { return item.id + ':' + name }
+function aiNameState(item, name) {
+  if ((item.suppressed || []).includes(name)) return 'suppressed'
+  if ((item.locked || []).includes(name)) return 'locked'
+  if ((item.existing || []).includes(name)) return 'existing'
+  return 'new'
+}
+function aiToggle(item, name) {
+  if (aiNameState(item, name) === 'suppressed') return
+  const key = aiKey(item, name)
+  aiPicked[key] = !aiPicked[key]
+}
+function aiPickedNames(item) {
+  return (item.tags_ai || []).filter((name) => aiPicked[aiKey(item, name)])
+}
+function clearAiPicked(item) {
+  for (const name of item.tags_ai || []) delete aiPicked[aiKey(item, name)]
+}
+async function aiPromote(item, names) {
+  if (aiBusy.value) return
+  const picked = (names || aiPickedNames(item))
+    .filter((name) => aiNameState(item, name) !== 'suppressed')
+  if (!picked.length) { toast(t('tags.aiPickNone'), 'err'); return }
+  aiBusy.value = true
+  try {
+    const r = await aiTagsPromote([{ movie_id: item.id, names: picked }])
+    toast(t('tags.aiPromoted', { n: r.promoted || 0 }), 'ok', 8000, {
+      label: t('tags.undoAiPromote'), fn: () => aiUndo(r.op_id),
+    })
+    clearAiPicked(item)
+    await loadAiPending()
+    await afterChange()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    aiBusy.value = false
+  }
+}
+async function aiReject(item, names) {
+  if (aiBusy.value) return
+  const picked = names || aiPickedNames(item)
+  if (!picked.length) { toast(t('tags.aiPickNone'), 'err'); return }
+  aiBusy.value = true
+  try {
+    await aiTagsReject(item.id, picked)
+    toast(t('tags.aiRejected', { n: picked.length }), 'ok')
+    clearAiPicked(item)
+    await loadAiPending()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    aiBusy.value = false
+  }
+}
+async function aiUndo(opId = '') {
+  if (aiBusy.value) return
+  aiBusy.value = true
+  try {
+    const r = await aiTagsUndo(opId)
+    if (!r.ok) { toast(r.reason || t('tags.aiUndoEmpty'), 'err'); return }
+    toast(t('tags.aiUndone', { n: r.tags_deleted || 0 }), 'ok')
+    await loadAiPending()
+    await afterChange()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    aiBusy.value = false
+  }
 }
 
 /* ---------- 选择 ---------- */
@@ -228,6 +388,59 @@ async function setColor(tag, color, textColor) {
     busy.value = false
   }
 }
+
+/* ---------- 说明 / 分组 ---------- */
+function openInfo(tag) {
+  kindMenuId.value = 0
+  colorMenuId.value = 0
+  renamingId.value = 0
+  const next = infoEditId.value === tag.id ? 0 : tag.id
+  infoEditId.value = next
+  if (next) {
+    infoDesc.value = tag.description || ''
+    infoGroup.value = tag.group_name || ''
+    infoParent.value = tag.parent_id || 0
+  }
+}
+function cancelInfo() {
+  infoEditId.value = 0
+  infoDesc.value = ''
+  infoGroup.value = ''
+}
+/** 从待整理区点头像编辑：跳到「全部」并搜索该标签，再打开行内编辑面板 */
+async function editInfoFromReview(tag) {
+  tab.value = 'all'
+  q.value = tag.name
+  await nextTick()
+  const full = tags.value.find((item) => item.id === tag.id) || tag
+  openInfo(full)
+  nextTick(() => {
+    const el = document.querySelector('.tgm-info-panel input')
+    if (el) el.focus()
+  })
+}
+async function saveInfo(tag) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const parentId = Number(infoParent.value) || 0
+    await updateTag(tag.id, {
+      description: infoDesc.value,
+      group_name: infoGroup.value,
+      parent_id: parentId,
+    })
+    tag.description = String(infoDesc.value || '').trim()
+    tag.group_name = String(infoGroup.value || '').trim()
+    tag.parent_id = parentId
+    cancelInfo()
+    toast(t('tags.infoSaved'), 'ok')
+    await afterChange()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    busy.value = false
+  }
+}
 function applyHex(tag) {
   let value = String(customHex.value || '').trim()
   if (!value.startsWith('#')) value = '#' + value
@@ -239,10 +452,12 @@ function applyHex(tag) {
 }
 function toggleKind(tag) {
   colorMenuId.value = 0
+  infoEditId.value = 0
   kindMenuId.value = kindMenuId.value === tag.id ? 0 : tag.id
 }
 function toggleColor(tag) {
   kindMenuId.value = 0
+  infoEditId.value = 0
   const next = colorMenuId.value === tag.id ? 0 : tag.id
   colorMenuId.value = next
   if (next) customHex.value = tag.color || '#3b82f6'
@@ -306,6 +521,25 @@ function openMerge() {
     .sort((a, b) => (b.count || 0) - (a.count || 0))[0].id
   mergeOpen.value = true
 }
+async function undoLastMerge(logId = 0) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const r = await undoMergeTags(logId)
+    if (!r.ok) {
+      toast(r.reason || t('tags.noUndoMerge'), 'err')
+      await afterChange()
+      return
+    }
+    const n = (r.restored && r.restored.tags) || 0
+    toast(t('tags.mergeUndone', { n }), 'ok')
+    await afterChange()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    busy.value = false
+  }
+}
 async function mergeSelected() {
   const target = tags.value.find((tag) => tag.id === mergeTargetId.value)
   const sources = selected.value.filter((id) => id !== mergeTargetId.value)
@@ -315,7 +549,9 @@ async function mergeSelected() {
   busy.value = true
   try {
     const r = await mergeTags(sources, target.id)
-    toast(t('tags.merged', { n: r.merged, r: r.relations }), 'ok', 4000)
+    toast(t('tags.merged', { n: r.merged, r: r.relations }), 'ok', 8000, {
+      label: t('tags.undoMerge'), fn: () => undoLastMerge(r.log_id),
+    })
     clearSelection()
     await afterChange()
   } catch (e) {
@@ -340,7 +576,9 @@ async function mergeGroup(group) {
   busy.value = true
   try {
     const r = await mergeTags(sources, targetId)
-    toast(t('tags.merged', { n: r.merged, r: r.relations }), 'ok', 4000)
+    toast(t('tags.merged', { n: r.merged, r: r.relations }), 'ok', 8000, {
+      label: t('tags.undoMerge'), fn: () => undoLastMerge(r.log_id),
+    })
     await afterChange()
   } catch (e) {
     toast(e.message, 'err')
@@ -353,6 +591,7 @@ async function mergeGroup(group) {
 function startRename(tag) {
   kindMenuId.value = 0
   colorMenuId.value = 0
+  infoEditId.value = 0
   renamingId.value = tag.id
   renameFrom.value = tag.name
   renameText.value = tag.name
@@ -480,7 +719,13 @@ function openState() {
   nextTick(() => { if (searchEl.value) searchEl.value.focus() })
 }
 watch(() => props.open, (open) => { if (open) openState() })
-watch(tab, () => { clearSelection(); kindMenuId.value = 0; colorMenuId.value = 0 })
+watch(tab, () => {
+  clearSelection()
+  kindMenuId.value = 0
+  colorMenuId.value = 0
+  groupFilter.value = ''
+  if (tab.value === 'ai_pending') loadAiPending()
+})
 watch(selected, () => { if (mergeOpen.value) mergeOpen.value = false }, { deep: true })
 function onKeydown(e) {
   if (!props.open || e.key !== 'Escape') return
@@ -531,6 +776,11 @@ onBeforeUnmount(() => {
                 <span>{{ tabLabel('review') }}</span>
                 <span v-if="reviewCount" class="tgm-nav-count alert">{{ reviewCount }}</span>
               </button>
+              <button class="tgm-nav-item" :class="{ on: tab === 'ai_pending' }" @click="tab = 'ai_pending'">
+                <span class="tgm-nav-glyph">✦</span>
+                <span>{{ tabLabel('ai_pending') }}</span>
+                <span v-if="aiPending.total" class="tgm-nav-count">{{ aiPending.total }}</span>
+              </button>
               <button class="tgm-nav-item" :class="{ on: tab === 'hidden' }" @click="tab = 'hidden'">
                 <span class="tgm-nav-glyph">◌</span>
                 <span>{{ tabLabel('hidden') }}</span>
@@ -549,14 +799,66 @@ onBeforeUnmount(() => {
           </nav>
 
           <main class="tgm-main">
+            <!-- AI 待审阅标签 -->
+            <template v-if="tab === 'ai_pending'">
+              <div class="tgm-page-head">
+                <div>
+                  <h4>{{ $t('tags.aiReviewTitle') }}</h4>
+                  <p>{{ $t('tags.aiReviewDesc') }}</p>
+                </div>
+                <div class="tgm-page-actions">
+                  <button class="tgm-btn ghost" :disabled="aiBusy" @click="aiUndo(0)">{{ $t('tags.undoAiPromote') }}</button>
+                  <button class="tgm-btn ghost" :disabled="aiLoading" @click="loadAiPending">{{ $t('tags.refresh') }}</button>
+                </div>
+              </div>
+              <div class="tgm-scroll">
+                <div v-if="aiLoading" class="tgm-empty"><span class="tgm-spinner"></span>{{ $t('tags.loading') }}</div>
+                <div v-else-if="!aiPending.items.length" class="tgm-empty">
+                  <span class="tgm-empty-mark">✦</span>
+                  <b>{{ $t('tags.aiEmpty') }}</b>
+                  <span>{{ $t('tags.aiEmptyHint') }}</span>
+                </div>
+                <div v-else class="ai-list">
+                  <article v-for="item in aiPending.items" :key="item.id" class="ai-item">
+                    <div class="ai-item-head">
+                      <b class="ai-code">{{ item.code || ('#' + item.id) }}</b>
+                      <span class="ai-title ellipsis" :title="item.title">{{ item.title }}</span>
+                    </div>
+                    <div class="ai-chips">
+                      <button v-for="name in item.tags_ai" :key="name" class="ai-chip"
+                              :class="[aiNameState(item, name), { on: aiPicked[aiKey(item, name)] }]"
+                              :disabled="aiNameState(item, name) === 'suppressed'"
+                              @click="aiToggle(item, name)">{{ name }}</button>
+                    </div>
+                    <div class="ai-actions">
+                      <button class="tgm-btn primary small" :disabled="aiBusy" @click="aiPromote(item)">
+                        {{ $t('tags.aiPromoteSelected') }}
+                      </button>
+                      <button class="tgm-btn small" :disabled="aiBusy"
+                              @click="aiPromote(item, item.tags_ai.filter((n) => aiNameState(item, n) !== 'suppressed'))">
+                        {{ $t('tags.aiPromoteAll') }}
+                      </button>
+                      <button class="tgm-text-btn danger" :disabled="aiBusy" @click="aiReject(item)">
+                        {{ $t('tags.aiRejectSelected') }}
+                      </button>
+                    </div>
+                  </article>
+                </div>
+              </div>
+            </template>
+
             <!-- 待整理 -->
-            <template v-if="tab === 'review'">
+            <template v-else-if="tab === 'review'">
               <div class="tgm-page-head">
                 <div>
                   <h4>{{ $t('tags.reviewTitle') }}</h4>
                   <p>{{ $t('tags.reviewDesc') }}</p>
                 </div>
-                <button class="tgm-btn ghost" @click="load">{{ $t('tags.refresh') }}</button>
+                <div class="tgm-page-actions">
+                  <button v-if="reviewData.last_merge" class="tgm-btn ghost" :disabled="busy"
+                          @click="undoLastMerge(0)">{{ $t('tags.undoLastMerge') }}</button>
+                  <button class="tgm-btn ghost" @click="load">{{ $t('tags.refresh') }}</button>
+                </div>
               </div>
 
               <div class="tgm-scroll">
@@ -583,6 +885,46 @@ onBeforeUnmount(() => {
                       {{ $t('tags.merge') }}
                     </button>
                   </article>
+                </section>
+
+                <section v-if="reviewData.no_description.length" class="tgm-review-section">
+                  <div class="tgm-section-head">
+                    <div>
+                      <h5>{{ $t('tags.noDescription') }}</h5>
+                      <p>{{ $t('tags.noDescriptionHint') }}</p>
+                    </div>
+                    <span class="tgm-section-count">{{ reviewData.no_description.length }}</span>
+                  </div>
+                  <div class="tgm-review-list">
+                    <div v-for="tag in reviewData.no_description" :key="tag.id" class="tgm-review-row">
+                      <span class="tgm-swatch mini" :class="{ 'is-empty': !tag.color }" :style="swatchStyle(tag)"></span>
+                      <span class="tgm-review-name">{{ tag.name }}</span>
+                      <span v-if="tag.group_name" class="tgm-review-count">{{ tag.group_name }}</span>
+                      <span class="tgm-review-actions">
+                        <button class="tgm-text-btn" @click="editInfoFromReview(tag)">{{ $t('tags.addDescription') }}</button>
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section v-if="reviewData.no_group.length" class="tgm-review-section">
+                  <div class="tgm-section-head">
+                    <div>
+                      <h5>{{ $t('tags.noGroup') }}</h5>
+                      <p>{{ $t('tags.noGroupHint') }}</p>
+                    </div>
+                    <span class="tgm-section-count">{{ reviewData.no_group.length }}</span>
+                  </div>
+                  <div class="tgm-review-list">
+                    <div v-for="tag in reviewData.no_group" :key="tag.id" class="tgm-review-row">
+                      <span class="tgm-swatch mini" :class="{ 'is-empty': !tag.color }" :style="swatchStyle(tag)"></span>
+                      <span class="tgm-review-name">{{ tag.name }}</span>
+                      <span class="tgm-review-count">{{ $t('tags.usage', { n: tag.count }) }}</span>
+                      <span class="tgm-review-actions">
+                        <button class="tgm-text-btn" @click="editInfoFromReview(tag)">{{ $t('tags.addGroup') }}</button>
+                      </span>
+                    </div>
+                  </div>
                 </section>
 
                 <section v-if="reviewData.aliases.length" class="tgm-review-section">
@@ -647,9 +989,20 @@ onBeforeUnmount(() => {
                   <button :class="{ on: sort === 'usage' }" @click="sort = 'usage'">{{ $t('tags.sortUse') }}</button>
                   <button :class="{ on: sort === 'name' }" @click="sort = 'name'">{{ $t('tags.sortName') }}</button>
                 </div>
+                <button class="tgm-btn ghost icon" :class="{ on: treeMode }" @click="treeMode = !treeMode">
+                  <span>⌘</span> {{ treeMode ? $t('tags.flatMode') : $t('tags.treeMode') }}
+                </button>
                 <button v-if="!rebuild.running" class="tgm-btn ghost icon" @click="startRebuild">
                   <span class="tgm-rotate">↻</span> {{ $t('tags.rebuild') }}
                 </button>
+              </div>
+
+              <div v-if="groupNames.length" class="tgm-groups">
+                <span class="tgm-groups-label">{{ $t('tags.groupFilter') }}</span>
+                <button class="tgm-group-chip" :class="{ on: !groupFilter }"
+                        @click="groupFilter = ''">{{ $t('tags.groupAll') }}</button>
+                <button v-for="g in groupNames" :key="g" class="tgm-group-chip"
+                        :class="{ on: groupFilter === g }" @click="groupFilter = g">{{ g }}</button>
               </div>
 
               <div v-if="rebuild.running" class="tgm-runbar">
@@ -742,12 +1095,17 @@ onBeforeUnmount(() => {
                             :style="swatchStyle(tag)"></span>
                     </button>
 
-                    <div class="tgm-name-block">
+                    <div class="tgm-name-block"
+                         :style="treeMode ? { paddingLeft: (depthOf(tag) * 16) + 'px' } : null">
                       <div class="tgm-name-line">
                         <span class="tgm-name">{{ tag.name }}</span>
                         <span v-if="tag.hidden" class="tgm-state-badge">{{ $t('tags.hidden') }}</span>
                       </div>
-                      <span class="tgm-sub">{{ kindLabel(kindOf(tag)) }} · {{ $t('tags.usage', { n: tag.count }) }}</span>
+                      <span class="tgm-sub">
+                        {{ kindLabel(kindOf(tag)) }} · {{ $t('tags.usage', { n: tag.count }) }}
+                        <template v-if="tag.group_name"> · {{ tag.group_name }}</template>
+                      </span>
+                      <span v-if="tag.description" class="tgm-desc" :title="tag.description">{{ tag.description }}</span>
                     </div>
 
                     <button class="tgm-kind-btn" :class="kindClass(tag)" @click.stop="toggleKind(tag)">
@@ -757,6 +1115,7 @@ onBeforeUnmount(() => {
                     </button>
 
                     <div class="tgm-row-actions">
+                      <button class="tgm-text-btn" @click.stop="openInfo(tag)">{{ $t('tags.info') }}</button>
                       <button class="tgm-text-btn" @click.stop="startRename(tag)">{{ $t('tags.rename') }}</button>
                       <button v-if="!tag.hidden" class="tgm-text-btn" @click.stop="setHidden(tag, true)">{{ $t('tags.hide') }}</button>
                       <button v-else class="tgm-text-btn" @click.stop="setHidden(tag, false)">{{ $t('tags.unhide') }}</button>
@@ -791,6 +1150,34 @@ onBeforeUnmount(() => {
                         <input v-model="customHex" class="tgm-hex" maxlength="7" placeholder="#3b82f6"
                                @keydown.enter.prevent="applyHex(tag)" />
                         <button class="tgm-btn primary small" @click="applyHex(tag)">{{ $t('tags.applyColor') }}</button>
+                      </div>
+                    </div>
+
+                    <div v-if="infoEditId === tag.id" class="tgm-inline-panel info-panel" @click.stop>
+                      <div class="tgm-panel-head">
+                        <span class="tgm-panel-label">{{ $t('tags.infoTitle') }}</span>
+                        <span class="tgm-panel-hint">{{ $t('tags.infoHint') }}</span>
+                      </div>
+                      <div class="tgm-info-row">
+                        <label>{{ $t('tags.parentTag') }}</label>
+                        <select v-model="infoParent" class="tgm-info-input">
+                          <option :value="0">{{ $t('tags.parentNone') }}</option>
+                          <option v-for="p in parentOptions" :key="p.id" :value="p.id">{{ p.name }}</option>
+                        </select>
+                      </div>
+                      <div class="tgm-info-row">
+                        <label>{{ $t('tags.tagGroup') }}</label>
+                        <input v-model="infoGroup" class="tgm-info-input" maxlength="40"
+                               :placeholder="$t('tags.groupPh')" />
+                      </div>
+                      <div class="tgm-info-row">
+                        <label>{{ $t('tags.tagDesc') }}</label>
+                        <textarea v-model="infoDesc" class="tgm-info-area" rows="2" maxlength="200"
+                                  :placeholder="$t('tags.descPh')"></textarea>
+                      </div>
+                      <div class="tgm-info-actions">
+                        <button class="tgm-btn primary small" :disabled="busy" @click="saveInfo(tag)">{{ $t('tags.save') }}</button>
+                        <button class="tgm-btn small" @click="cancelInfo">{{ $t('tags.cancel') }}</button>
                       </div>
                     </div>
 
@@ -903,11 +1290,25 @@ onBeforeUnmount(() => {
 }
 .tgm-page-head h4 { margin: 0; font-size: 15px; color: var(--c-text); }
 .tgm-page-head p { margin: 5px 0 0; font-size: 12px; color: var(--c-text-3); }
+.tgm-page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tgm-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 18px; }
 .tgm-toolbar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 18px 20px 10px;
 }
+/* 自定义分组筛选：只在有分组时出现，避免空库多一行噪音 */
+.tgm-groups {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 0 20px 8px;
+}
+.tgm-groups-label { font-size: 11.5px; color: var(--c-text-3); margin-right: 2px; }
+.tgm-group-chip {
+  border: 1px solid var(--c-line); background: var(--c-surface-2);
+  color: var(--c-text-2); border-radius: 999px; padding: 2px 9px;
+  font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.tgm-group-chip:hover { color: var(--c-text); border-color: var(--c-primary-line); }
+.tgm-group-chip.on { background: var(--c-primary); border-color: var(--c-primary); color: #fff; }
 .tgm-search {
   flex: 1; min-width: 180px; display: flex; align-items: center; gap: 8px;
   height: 36px; padding: 0 12px; border-radius: 10px;
@@ -943,6 +1344,24 @@ onBeforeUnmount(() => {
 .tgm-btn.ghost { background: transparent; border-color: var(--c-line); color: var(--c-text-2); }
 .tgm-btn.small { height: 30px; padding: 0 10px; font-size: 12px; }
 .tgm-btn.icon { gap: 7px; }
+.tgm-btn.icon.on { color: var(--c-primary); border-color: var(--c-primary); }
+/* AI 待审阅 */
+.ai-list { display: flex; flex-direction: column; gap: 8px; padding: 0 4px 12px; }
+.ai-item { padding: 10px 12px; border-radius: 11px; border: 1px solid var(--c-line); background: var(--c-surface-2); }
+.ai-item-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ai-code { font-family: var(--font-mono, monospace); font-size: 12.5px; color: var(--c-accent); }
+.ai-title { color: var(--c-text-2); font-size: 12px; }
+.ai-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.ai-chip {
+  border: 1px solid var(--c-line); background: var(--c-surface); color: var(--c-text-2);
+  border-radius: 999px; padding: 3px 9px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.ai-chip.new { border-style: dashed; }
+.ai-chip.existing { border-color: var(--c-ok); color: var(--c-ok); }
+.ai-chip.locked { border-color: var(--c-warn); color: var(--c-warn); }
+.ai-chip.suppressed { opacity: .45; cursor: not-allowed; text-decoration: line-through; }
+.ai-chip.on { background: var(--c-primary); border-color: var(--c-primary); color: #fff; }
+.ai-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tgm-btn:disabled { opacity: .45; cursor: default; }
 .tgm-rotate { font-size: 14px; line-height: 1; }
 .tgm-text-btn {
@@ -1063,6 +1482,11 @@ onBeforeUnmount(() => {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .tgm-sub { color: var(--c-text-3); font-size: 11px; }
+.tgm-desc {
+  color: var(--c-text-3); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 52ch;
+}
 .tgm-state-badge {
   flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
   font-size: 10px; color: var(--c-text-3); background: var(--c-surface-3);
@@ -1109,6 +1533,19 @@ onBeforeUnmount(() => {
 }
 .tgm-hex:focus { border-color: var(--c-primary); box-shadow: 0 0 0 3px var(--c-primary-soft); }
 .rename-panel { flex-direction: row; align-items: center; }
+/* 说明 / 分组编辑面板 */
+.info-panel { flex-direction: column; align-items: stretch; gap: 8px; }
+.tgm-info-row { display: flex; align-items: flex-start; gap: 8px; }
+.tgm-info-row label { flex: 0 0 52px; padding-top: 7px; font-size: 11.5px; color: var(--c-text-3); }
+.tgm-info-input, .tgm-info-area {
+  flex: 1; min-width: 0; padding: 7px 9px; border-radius: 8px;
+  background: var(--c-surface); border: 1px solid var(--c-line);
+  color: var(--c-text); font: inherit; font-size: 12.5px; outline: none; resize: vertical;
+}
+.tgm-info-input:focus, .tgm-info-area:focus {
+  border-color: var(--c-primary); box-shadow: 0 0 0 3px var(--c-primary-soft);
+}
+.tgm-info-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .tgm-rename-input {
   flex: 1; min-width: 140px; height: 32px; padding: 0 10px; border-radius: 8px;
   background: var(--c-surface); border: 1px solid var(--c-line);

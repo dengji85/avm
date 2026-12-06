@@ -93,6 +93,21 @@ def ingest_sync(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     return res
 
 
+@router.post("/ingest/metadata")
+def ingest_metadata(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """浏览器插件采集页面字段：用户确认后写入标题 / 女优 / 厂牌 / 封面等元数据。
+
+    与 link 的「加入片库」互补：link 解决页面身份与播放来源，这里解决
+    国产 / FC2 / 欧美页面刮不到时的手工补全。字段锁仍然生效。
+    """
+    from .. import ingest
+    from ..db import db
+    if not isinstance(payload, dict) or not payload:
+        raise HTTPException(status_code=400, detail="请求内容不能为空")
+    with db() as conn:
+        return _check(ingest.save_metadata(conn, payload))
+
+
 @router.post("/ingest/events")
 def ingest_events(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     """观看事件：start / heartbeat / pause / end → watch_sessions + watch_progress。"""
