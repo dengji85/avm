@@ -115,7 +115,9 @@ function openWorkspace(m, opts = {}) {
   hydrate()
   chat.restoreAction()
   if (!m && !state.currentId) chat.loadDigest()
-  if (opts.ask) chat.input = String(opts.ask)
+  // chat.input 是 ref：必须写 .value。直接赋字符串会把 ref 整个替换掉，
+  // 之后 send() 内部读 input.value 永远是空，发送静默失效（设置页「让助手改」会走到这里）。
+  if (opts.ask) chat.input.value = String(opts.ask)
   if (opts.skill) chat.start(opts.skill)
   else chat.focus()
 }
