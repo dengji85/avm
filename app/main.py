@@ -317,6 +317,10 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
                 resp = JSONResponse(
                     status_code=401,
                     content={"detail": "需要访问令牌", "code": "NO_TOKEN"},
+                    # 失败响应不缓存：封面等 <img> 请求登录前就是 401，
+                    # 若被浏览器 / 反代缓存住，登录后同一 URL 仍拿失败结果，
+                    # 表现为「输完令牌封面不显示，必须刷新页面」。
+                    headers={"Cache-Control": "no-store"},
                 )
                 # 顺手清掉已失效的会话 Cookie：否则浏览器会一直带着作废的 sid 重试，
                 # 表现为「刷新 / 点开播放又要求输令牌」（重启、换实例之后尤其明显）。
@@ -334,6 +338,8 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 status_code=423,
                 content={"detail": "内容已锁定", "code": "LOCKED"},
+                # 同 401：锁定期间失败的图片请求不能被缓存，解锁后要能重新取图
+                headers={"Cache-Control": "no-store"},
             )
 
         # 6) 只读 API Key 不得执行写操作（脚本误用 / 泄漏后的影响面收敛）

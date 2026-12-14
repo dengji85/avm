@@ -121,18 +121,42 @@ export const COVER_PLACEHOLDER =
 export const AVATAR_PLACEHOLDER =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Crect width='100%25' height='100%25' fill='%23181c26'/%3E%3Ccircle cx='100' cy='78' r='34' fill='%232a3040'/%3E%3Cpath d='M40 190c0-33 27-60 60-60s60 27 60 60z' fill='%232a3040'/%3E%3C/svg%3E"
 
+/* 封面 / 头像加载失败的处理：先延迟重试一次，再退到占位图。
+ *
+ * 失败常常是暂时的：登录 / 隐私解锁瞬间请求还是 401 / 423；慢机器（ARM / NAS）
+ * 上服务端可能还在裁缩略图。旧实现一次失败就把 <img> 换成占位图并打上标记，
+ * 之后即使数据刷新也不会重取，只能整页刷新 —— 即 issue #13。
+ */
+const FALLBACK_RETRY_MS = 1200
+
+function retryOrFallback(img, placeholder) {
+  if (!img) return
+  const failed = img.currentSrc || img.src || ''
+  if (!failed || failed.startsWith('data:')) return   // 占位图自己也失败：放弃
+  // 同一个图片地址只重试一次（去掉上一次重试加的 r= 参数再比较）
+  const base = failed.replace(/([?&])r=\d+$/, '')
+  // 卡片用 srcset 做 1x/2x：有 srcset 时单独改 src 不生效，必须先摘掉
+  if (img.dataset.fbRetried !== base) {
+    img.dataset.fbRetried = base
+    setTimeout(() => {
+      if (!img.isConnected) return
+      img.removeAttribute('srcset')
+      img.src = base + (base.includes('?') ? '&' : '?') + 'r=' + Date.now()
+    }, FALLBACK_RETRY_MS)
+    return
+  }
+  if (img.dataset.fb === base) return
+  img.dataset.fb = base
+  img.removeAttribute('srcset')
+  img.src = placeholder
+}
+
 export function coverFallback(e) {
-  const img = e && e.target ? e.target : e
-  if (!img || img.dataset.fb) return
-  img.dataset.fb = '1'
-  img.src = COVER_PLACEHOLDER
+  retryOrFallback(e && e.target ? e.target : e, COVER_PLACEHOLDER)
 }
 
 export function avatarFallback(e) {
-  const img = e && e.target ? e.target : e
-  if (!img || img.dataset.fb) return
-  img.dataset.fb = '1'
-  img.src = AVATAR_PLACEHOLDER
+  retryOrFallback(e && e.target ? e.target : e, AVATAR_PLACEHOLDER)
 }
 
 /* ---------------- Toast 队列 ---------------- */

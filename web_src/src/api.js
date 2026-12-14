@@ -98,7 +98,19 @@ export const patch = (p, body) => api(p, { method: 'PATCH', body })
 export const del = (p, qs) => api(p + qstr(qs), { method: 'DELETE' })
 
 /* ---------------- 静态资源地址 ---------------- */
-export const coverUrl = (id) => `${API}/cover/${id}`
+/* 图片地址版本号：登录 / 隐私解锁成功后 +1。
+ *
+ * 为什么需要：封面加载失败时 <img> 已被 @error 换成占位图（见 utils.coverFallback），
+ * 而 Vue 只有在 src 变化时才重新赋值。未登录 / 锁定时请求全部 401/423，解锁后列表
+ * 重新拉到了数据，但卡片 key（影片 id）没变、src 也没变，浏览器就不会重新取图 ——
+ * 表现就是「输完令牌 / 解锁后封面不显示，必须手动刷新页面」。带上这个版本号后，
+ * 解锁瞬间所有图片 URL 都变了，Vue 会重新赋值 src，图片自然重试。
+ */
+export const imageEpoch = ref(0)
+export function bumpImageEpoch() { imageEpoch.value += 1 }
+const imgVer = () => `v=${imageEpoch.value}`
+
+export const coverUrl = (id) => `${API}/cover/${id}?${imgVer()}`
 /* 卡片用竖版海报（后端没有海报时自动回退原图）：2:3 容器里显示完整竖图，不再裁中间 */
 /* 批量生成竖版海报（不重刮元数据）：force=true 强制重生成 */
 export const genPosters = (force = false, upgrade = false) =>
@@ -108,8 +120,8 @@ export const posterTaskStart = (force = false, upgrade = false) =>
   post('/covers/posters/task', { force, upgrade })
 export const posterTaskState = () => get('/covers/posters/task')
 export const posterTaskCancel = () => post('/covers/posters/task/cancel', {})
-export const coverThumbUrl = (id, w = 360) => `${API}/cover/${id}?w=${w}&poster=1`
-export const previewUrl = (movieId, fname) => `${API}/covers/preview/${movieId}/${encodeURIComponent(fname)}`
+export const coverThumbUrl = (id, w = 360) => `${API}/cover/${id}?w=${w}&poster=1&${imgVer()}`
+export const previewUrl = (movieId, fname) => `${API}/covers/preview/${movieId}/${encodeURIComponent(fname)}?${imgVer()}`
 export const streamUrl = (id) => `${API}/stream/${id}`
 /* .strm 的 HLS 播放列表（服务端已把分片改写成同源地址，供 video.js / VHS 直接播） */
 export const strmHlsUrl = (id) => `${API}/strm/hls/${id}`
@@ -134,7 +146,9 @@ export const clearStreamCache = () => post('/stream-cache/clear', {})
 export const csvUrl = () => `${API}/export/csv`
 
 /* ---------------- 登录 / 会话（见 docs/安全与隐私设计.md） ---------------- */
-export const login = (token, totp = '', remember = false) => post('/auth/login', { token, totp, remember })
+/* 登录成功后图片版本号 +1：登录前失败的封面（401）会随 URL 变化自动重试 */
+export const login = (token, totp = '', remember = false) =>
+  post('/auth/login', { token, totp, remember }).then((r) => { bumpImageEpoch(); return r })
 export const trustedDevices = () => get('/auth/trusted')
 export const revokeTrusted = () => post('/auth/trusted/revoke-all', {})
 export const logout = () => post('/auth/logout', {})
@@ -158,7 +172,9 @@ export const revokeApiKey = (id) => del(`/auth/keys/${encodeURIComponent(id)}`)
 /* 隐私锁定：状态存服务端，刷新页面无法绕过 */
 export const privacyState = () => get('/privacy/state')
 export const privacyLock = (reason = 'manual') => post('/privacy/lock', { reason })
-export const privacyUnlock = (credential = '') => post('/privacy/unlock', { credential })
+/* 解锁成功后图片版本号 +1：锁定期间失败的封面会随 URL 变化自动重试 */
+export const privacyUnlock = (credential = '') =>
+  post('/privacy/unlock', { credential }).then((r) => { bumpImageEpoch(); return r })
 
 /* ---------------- 服务/访问控制 ---------------- */
 export const getServerInfo = () => get('/server/info')
@@ -170,8 +186,8 @@ export const rotateToken = (token) => post('/server/reset-token', { token })
 export const checkUpdate = (channel = 'stable') => get(`/server/check-update?channel=${encodeURIComponent(channel)}`)
 
 /* 女优头像 / 影片背景大图（fanart）：统一走后端接口，兼容本地文件名与远程 URL（墙内代理） */
-export const avatarUrl = (avatar) => avatar ? `${API}/avatar/${encodeURIComponent(avatar)}` : ''
-export const fanartUrl = (movieId) => `${API}/fanart/${movieId}`
+export const avatarUrl = (avatar) => avatar ? `${API}/avatar/${encodeURIComponent(avatar)}?${imgVer()}` : ''
+export const fanartUrl = (movieId) => `${API}/fanart/${movieId}?${imgVer()}`
 
 /* ---------------- 影片 ---------------- */
 export const listMovies = (params) => get('/movies', params)
@@ -209,7 +225,7 @@ export const adCheckRunOne = (id) => post(`/adcheck/${id}/run`, {})
 export const adCheckIgnore = (id, ignored = true) => post(`/adcheck/${id}/ignore`, { ignored })
 export const adCheckDelete = (id) => del(`/adcheck/${id}`)
 export const adCheckClear = () => post('/adcheck/clear', {})
-export const adSheetUrl = (id) => `${API}/adcheck/${id}/sheet`
+export const adSheetUrl = (id) => `${API}/adcheck/${id}/sheet?${imgVer()}`
 /* Emby 联动（只做「刮削后刷新媒体库」，不参与播放） */
 export const embyStatus = () => get('/emby/status')
 export const embyTest = (body = {}) => post('/emby/test', body)
@@ -328,6 +344,9 @@ export const getSoftwareStorage = () => get('/storage/software')
 export const cleanSoftwareStorage = (targets) => post('/storage/software/clean', { targets })
 export const getDedup = () => get('/dedup')
 export const resolveDedup = (body) => post('/dedup/resolve', body)
+// 劣质片筛查「清理」：只删点名的文件记录，不做同体积推断
+export const deleteDedupFiles = (fileIds, deleteFiles = true) =>
+  post('/dedup/files/delete', { file_ids: fileIds, delete_files: deleteFiles })
 export const movieVersions = (id) => get(`/movies/${id}/versions`)
 export const getQuality = () => get('/quality')
 export const cacheAvatars = () => post('/media/cache-avatars', {})

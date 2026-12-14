@@ -116,6 +116,9 @@ function reset() {
   loadMore()
 }
 
+/** 全局刷新事件：登录 / 隐私解锁 / 外部数据变更后重新拉取整行 */
+function onGlobalReload() { reset() }
+
 function updateEdges() {
   const el = vpEl.value
   if (!el) return
@@ -162,6 +165,9 @@ function observeSentinel() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  // 全局刷新（登录 / 隐私解锁 / 数据变更）：整行重新拉取。
+  // 锁定期间接口返回 423，行里是空的；不重拉就会一直空着，只能刷新页面。
+  window.addEventListener('avm-reload-view', onGlobalReload)
   io = new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
@@ -175,6 +181,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('avm-reload-view', onGlobalReload)
   if (io) io.disconnect()
   if (raf) cancelAnimationFrame(raf)
 })

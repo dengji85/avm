@@ -1276,11 +1276,11 @@ async function onUpload(e) {
   } catch (err) { toast(err.message, 'err') }
   e.target.value = ''
 }
-const coverSrc = computed(() => `${coverUrl(id.value)}?t=${bust.value}`)
+const coverSrc = computed(() => `${coverUrl(id.value)}&t=${bust.value}`)
 // 卡片位是 2:3：用竖版海报填满（横版原图会被居中裁切），灯箱仍给完整原图
 // 详情页顶部大图：有背景大图用 fanart（更宽、更干净），否则用完整横版封面
 const heroSrc = computed(() => (mv.value && mv.value.fanart
-  ? `${fanartUrl(id.value)}?t=${bust.value}`
+  ? `${fanartUrl(id.value)}&t=${bust.value}`
   : coverSrc.value))
 
 async function removeCover() {

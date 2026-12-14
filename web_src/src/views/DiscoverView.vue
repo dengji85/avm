@@ -13,7 +13,7 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { state, NAV_TABS, openMoviePlayer, openPlayQueue, clearPlayQueue, goSearch } from '../state.js'
 import { t } from '../i18n/index.js'
-import { toast, fmtMin, fmtSize, qualityTag } from '../utils.js'
+import { toast, fmtMin, fmtSize, qualityTag, coverFallback } from '../utils.js'
 import {
   listMovies, getRecommend, getFacets, getMovie, coverThumbUrl, toggleFlag,
   streamUrl, strmHlsUrl, strmCacheProgress,
@@ -724,7 +724,7 @@ watch(checklistHidden, refreshLibTotal)
             @mouseenter="onStripEnter(m, $event.currentTarget, i)"
             @mouseleave="onStripLeave"
           >
-            <img class="disc-strip__thumb" :src="coverThumbUrl(m.id, 200)" :alt="m.title" loading="lazy" />
+            <img class="disc-strip__thumb" :src="coverThumbUrl(m.id, 200)" :alt="m.title" loading="lazy" @error="coverFallback" />
             <span v-if="canHover" class="disc-strip__play" aria-hidden="true">
               <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l10.5-6.5z"/></svg>
             </span>

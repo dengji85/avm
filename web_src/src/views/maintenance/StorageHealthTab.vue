@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
 import { state } from '../../state.js'
-import { getStorage, getIntegrity, getHealthCheck, getDedup, resolveDedup, getQuality, sniffCovers, getSoftwareStorage, cleanSoftwareStorage, checkMissing, storageRoots, getOrphans, cleanOrphans, normalizeGenres } from '../../api.js'
+import { getStorage, getIntegrity, getHealthCheck, getDedup, resolveDedup, deleteDedupFiles, getQuality, sniffCovers, getSoftwareStorage, cleanSoftwareStorage, checkMissing, storageRoots, getOrphans, cleanOrphans, normalizeGenres } from '../../api.js'
 import { toast, confirmDialog, fmtSize } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 import PageHead from '../../components/PageHead.vue'
@@ -141,6 +141,16 @@ async function loadRoots() {
 async function runDedup() { dedupLoading.value = true; try { dedup.value = await getDedup(); toast(t('maint.detectDone'), 'ok') } catch (e) { toast(e.message, 'err') } finally { dedupLoading.value = false } }
 async function runQuality() { qualityLoading.value = true; try { quality.value = await getQuality(); toast(t('maint.qualityDone'), 'ok') } catch (e) { toast(e.message, 'err') } finally { qualityLoading.value = false } }
 
+/* 清理结果统一提示：删除失败的文件后端会保留记录，别只报「已清理 N 个」 */
+function toastCleaned(r) {
+  const failed = (r && r.failed) || []
+  if (failed.length) {
+    toast(t('maint.cleanPartial', { n: (r && r.removed) || 0, m: failed.length }), 'err')
+    return
+  }
+  toast(t('maint.cleaned', { n: (r && r.removed) || 0 }), 'ok')
+}
+
 async function keepFile(kind, fileId, group) {
   const ok = await confirmDialog(t('maint.keepFileTitle'), t('maint.keepFileDesc', { n: (group.files || []).length - 1 }), { danger: true, okText: t('maint.confirmClean') })
   if (!ok) return
@@ -160,7 +170,7 @@ async function keepFile(kind, fileId, group) {
       toast((r && r.message) || t('maint.cleanFailed'), 'err')
       return
     }
-    toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok')
+    toastCleaned(r)
     await runDedup(); await load()
   } catch (e) { toast(e.message, 'err') }
 }
@@ -178,12 +188,16 @@ function versionTone(k) {
   if (k === '4k') return 'accent'
   return ''
 }
+/* 劣质片「清理」：点哪条清哪条。
+   - 有 keep_file_id（同番号劣质版）：保留最优版，只删当前这一条；
+   - 无 keep_file_id（广告样片 / 低码率 / 磁盘缺失）：按 file_id 精确清理，
+     绝不按「同体积」推断，否则会误删同体积的正常在库文件。 */
 async function cleanQuality(it) {
   if (it.keep_file_id) {
     const ok = await confirmDialog(t('maint.cleanLowTitle'), t('maint.cleanLowDesc', { keep: fmtSize(it.keep_size), cur: fmtSize(it.size) }), { danger: true, okText: t('maint.confirmClean') })
     if (!ok) return
     try {
-      const body = { kind: 'version', keep_file_id: it.keep_file_id, delete_files: true }
+      const body = { kind: 'version', keep_file_id: it.keep_file_id, delete_files: true, target_ids: [it.file_id] }
       let r = await resolveDedup(body)
       if (r && r.requires_confirm) {
         const ok2 = await confirmDialog(
@@ -198,13 +212,17 @@ async function cleanQuality(it) {
         toast((r && r.message) || t('maint.cleanFailed'), 'err')
         return
       }
-      toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok')
+      toastCleaned(r)
       await runQuality(); await load()
     } catch (e) { toast(e.message, 'err') }
   } else {
     const ok = await confirmDialog(t('maint.delRecTitle'), t('maint.delRecDesc', { path: it.path || it.title || '' }), { danger: true, okText: t('maint.confirmDelete') })
     if (!ok) return
-    try { const r = await resolveDedup({ kind: 'exact', keep_file_id: it.file_id, delete_files: true }); toast(t('maint.cleaned', { n: r.removed || 0 }), 'ok'); await runQuality(); await load() } catch (e) { toast(e.message, 'err') }
+    try {
+      const r = await deleteDedupFiles([it.file_id], true)
+      toastCleaned(r)
+      await runQuality(); await load()
+    } catch (e) { toast(e.message, 'err') }
   }
 }
 async function doSniff() { try { const r = await sniffCovers(); toast(t('maint.sniffMatched', { n: (r && r.matched) || 0 }), 'ok'); await load() } catch (e) { toast(e.message, 'err') } }

@@ -4671,11 +4671,32 @@ def dedup_resolve(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     keep_file_id = int(payload.get("keep_file_id", 0))
     delete_files = bool(payload.get("delete_files", False))
     confirm_drop_original = bool(payload.get("confirm_drop_original", False))
+    target_ids = [int(x) for x in (payload.get("target_ids") or []) if str(x).strip().isdigit()]
     if kind not in {"exact", "version"}:
         raise HTTPException(400, "kind 仅支持 exact / version")
     with db() as conn:
-        return dedupe.resolve_group_checked(
-            conn, kind, keep_file_id, delete_files, confirm_drop_original)
+        res = dedupe.resolve_group_checked(
+            conn, kind, keep_file_id, delete_files, confirm_drop_original, target_ids)
+    if res.get("reason") in {"no_quick_hash", "keep_missing", "not_found"}:
+        raise HTTPException(400, res.get("message") or "无法执行清理")
+    return res
+
+
+@router.post("/dedup/files/delete")
+def dedup_delete_files(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """按明确文件 ID 清理（劣质片筛查「清理」按钮）：只动点名的记录。
+
+    不做任何同体积 / 同番号推断，磁盘文件按 library.delete_to_recycle_bin 走回收站。
+    """
+    raw = payload.get("file_ids")
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "请提供要清理的文件 ID 列表")
+    file_ids = [int(x) for x in raw if str(x).strip().isdigit()]
+    if not file_ids:
+        raise HTTPException(400, "文件 ID 不合法")
+    delete_files = bool(payload.get("delete_files", False))
+    with db() as conn:
+        return dedupe.resolve_files(conn, file_ids, delete_files)
 
 
 @router.get("/quality")

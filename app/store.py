@@ -2004,6 +2004,11 @@ def _delete_empty_movies(conn: sqlite3.Connection) -> Dict[str, Any]:
     return {"movies": len(victims), **purge_movie_assets(conn, victims)}
 
 
+def delete_empty_movies(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """公开入口：清掉没有任何文件记录的影片（劣质片清理删完记录后调用）。"""
+    return _delete_empty_movies(conn)
+
+
 def delete_movie(conn: sqlite3.Connection, movie_id: int,
                  purge_assets: bool = True) -> Dict[str, int]:
     """删除影片记录；默认一并清理它独占的软件数据文件。

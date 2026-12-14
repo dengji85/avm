@@ -473,6 +473,52 @@ def _strategy_changed(saved: Any, want: str) -> bool:
     return s != want and s.split(":")[0] != want
 
 
+# 正在后台补海报的封面（去重：同一张图被列表请求多次也只排一个任务）
+_POSTER_BUSY: set[str] = set()
+# 生成失败的不再反复排队：坏图 / 权限问题每次列表都重试只会白烧 CPU。
+# 换封面 = 新文件名，会重新尝试；上限防止长期运行无限增长。
+_POSTER_FAILED: set[str] = set()
+_POSTER_BUSY_LOCK = threading.Lock()
+
+
+def schedule_poster(cover_file: str, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """把「生成竖版海报」丢到后台，返回是否真的排了任务。
+
+    为什么不在请求里现裁：首页一屏就是 20+ 张卡片，历史库没跑过批量海报时每张都会
+    触发裁切（还可能带人脸定位）。x86 上不明显，ARM / NAS 上这 20 次裁切要几十秒，
+    浏览器那头就是「封面一直不出来，刷新一下才全出来」—— 刷新时海报已生成完。
+    所以请求线程只返回现有图，海报在后台慢慢补，下次访问自然用上。
+    """
+    key = str(cover_file or "").strip()
+    if not key:
+        return False
+    with _POSTER_BUSY_LOCK:
+        if key in _POSTER_BUSY or key in _POSTER_FAILED:
+            return False
+        _POSTER_BUSY.add(key)
+
+    def _run() -> None:
+        ok = False
+        try:
+            ok = bool(ensure_poster(key, cfg, allow_network=False))
+        except Exception:
+            ok = False
+        finally:
+            with _POSTER_BUSY_LOCK:
+                _POSTER_BUSY.discard(key)
+                if not ok and len(_POSTER_FAILED) < 500:
+                    _POSTER_FAILED.add(key)
+
+    try:
+        from .threadpool import submit_task
+        submit_task(_run)
+        return True
+    except Exception:
+        with _POSTER_BUSY_LOCK:
+            _POSTER_BUSY.discard(key)
+        return False
+
+
 def ensure_poster(cover_file: str, cfg: Optional[Dict[str, Any]] = None,
                   code: str = "", allow_network: bool = False) -> Optional[str]:
     """确保竖版海报存在（必要时重生成）。返回海报文件名，失败返回 None。

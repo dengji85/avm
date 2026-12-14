@@ -62,9 +62,10 @@ def get_cover(movie_id: int, request: Request, poster: int = 0, w: int = 0) -> R
     if poster and row["cover"]:
         path = images.poster_path(row["cover"])
         if path is None:
-            # 兜底就地生成（历史数据没跑过批量生成时，第一次访问即补齐）
-            images.ensure_poster(row["cover"], load_config(refresh=False))
-            path = images.poster_path(row["cover"])
+            # 历史数据没跑过批量生成时，旧实现在这里**同步**裁海报：首页一屏 20+ 张
+            # 图逐张裁切，慢机器（ARM / NAS）要几十秒，浏览器先超时 → 封面全变占位图，
+            # 刷新时海报已生成才正常。改为先返回现有封面，海报转后台补。
+            images.schedule_poster(row["cover"], load_config(refresh=False))
     if path is None:
         path = images.cover_path(row["cover"] or "")
     if path and w:

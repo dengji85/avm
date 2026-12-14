@@ -3,6 +3,7 @@
 import { computed, ref } from 'vue'
 import { aiWorkspace as ws } from '../../composables/aiWorkspace.js'
 import { coverThumbUrl } from '../../api.js'
+import { coverFallback } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 import AiCard from '../AiCard.vue'
 
@@ -32,7 +33,7 @@ function reasonText(r) {
     <div v-if="ai.similar.items.length" class="asst-sim">
       <div v-for="s in ai.similar.items" :key="s.id" class="asst-sim-card">
         <button class="asst-sim-open" @click="ws.gotoMovie(s.id)">
-          <img v-if="s.cover" :src="coverThumbUrl(s.id)" alt="" loading="lazy" />
+          <img v-if="s.cover" :src="coverThumbUrl(s.id)" alt="" loading="lazy" @error="coverFallback" />
           <span class="ellipsis">{{ s.code || s.title }}</span>
         </button>
         <div v-if="(s.reasons || []).length" class="asst-reasons">

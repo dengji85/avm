@@ -16,7 +16,7 @@ import {
   adCheckStatus, adSheetUrl, coverThumbUrl,
 } from '../../api.js'
 import { t } from '../../i18n/index.js'
-import { toast } from '../../utils.js'
+import { toast, coverFallback } from '../../utils.js'
 
 const job = reactive({
   running: false, total: 0, done: 0, percent: 0, checked: 0, flagged: 0,
@@ -204,7 +204,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 
         <ul class="ad-list">
           <li v-for="it in items" :key="it.movie_id" class="ad-item" :class="'lv-' + it.level">
-            <img class="ad-cover" :src="coverThumbUrl(it.movie_id, 120)" :alt="it.code" loading="lazy" />
+            <img class="ad-cover" :src="coverThumbUrl(it.movie_id, 120)" :alt="it.code" loading="lazy" @error="coverFallback" />
             <div class="ad-main">
               <div class="ad-line">
                 <span class="ad-code">{{ it.code || ('#' + it.movie_id) }}</span>

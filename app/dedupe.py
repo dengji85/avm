@@ -135,8 +135,72 @@ def pick_best(files: List[dict]) -> dict:
     return max(files, key=score)
 
 
+def _down_prefixes() -> List[str]:
+    """当前不可用的存储根前缀（外接盘 / NAS 掉线）。
+
+    这些位置下的文件不做任何删除动作：`os.path.exists` 在盘没挂载时对所有文件
+    都返回 False，若据此「清理失效记录」，拔一次盘就等于删库。
+    """
+    from . import roots as roots_mod
+    from .config import roots_to_scan
+    down = []
+    for r in roots_to_scan():
+        st = roots_mod.probe_root(r)
+        if not st.usable:
+            down.append(roots_mod.normalize_prefix(r))
+    return down
+
+
+def _delete_disk_file(path: str, cfg: Dict[str, Any]) -> str:
+    """删除单个磁盘文件。成功返回空串，失败返回中文原因。
+
+    默认走系统回收站（``library.delete_to_recycle_bin``，默认 true）。回收站
+    不可用时**不退回 os.remove**：清理劣质片可以重试，删错了不可恢复。
+    """
+    if not path:
+        return "路径为空"
+    if not os.path.exists(path):
+        return ""  # 磁盘上本来就没有，记录可以直接清
+    if bool((cfg.get("library") or {}).get("delete_to_recycle_bin", True)):
+        try:
+            from send2trash import send2trash
+        except Exception:
+            return "未安装 Send2Trash，无法移入回收站"
+        try:
+            send2trash(path)
+            return ""
+        except Exception:
+            return "移入回收站失败（文件被占用或回收站不可用）"
+    try:
+        os.remove(path)
+        return ""
+    except OSError as exc:
+        return "删除失败（%s）" % type(exc).__name__
+
+
+def _group_targets(conn, kind: str, row: dict, target_ids: Optional[List[int]] = None) -> List[dict]:
+    """算出「保留 row、移除同组其余文件」时要动的那些行。
+
+    target_ids 非空时只取其中点名的文件（劣质片筛查点哪条清哪条），绝不扩散到
+    同体积 / 同番号的其它文件。
+    """
+    if kind == "exact":
+        sql = ("SELECT * FROM movie_files WHERE size = ? AND quick_hash = ? "
+               "AND id <> ? AND missing = 0 AND COALESCE(kind,'local') <> 'online'")
+        params: List[Any] = [row["size"], row["quick_hash"], row["id"]]
+    else:  # version
+        sql = ("SELECT * FROM movie_files WHERE movie_id = ? AND id <> ? AND missing = 0 "
+               "AND COALESCE(kind,'local') <> 'online'")
+        params = [row["movie_id"], row["id"]]
+    if target_ids:
+        sql += " AND id IN (%s)" % ",".join("?" * len(target_ids))
+        params += [int(x) for x in target_ids]
+    return query_all(conn, sql, tuple(params))
+
+
 def resolve_group_checked(conn, kind: str, keep_file_id: int, delete_files: bool = False,
-                          confirm_drop_original: bool = False) -> Dict[str, Any]:
+                          confirm_drop_original: bool = False,
+                          target_ids: Optional[List[int]] = None) -> Dict[str, Any]:
     """带原版保护的版本清理。
 
     组内存在疑似原版、而用户选择保留的不是原版时，默认不执行，返回
@@ -146,12 +210,9 @@ def resolve_group_checked(conn, kind: str, keep_file_id: int, delete_files: bool
                     "SELECT f.* FROM movie_files f WHERE f.id = ?",
                     (keep_file_id,))
     if not row:
-        return {"ok": False, "reason": "文件不存在"}
+        return {"ok": False, "reason": "not_found", "message": "文件不存在"}
     if kind == "version":
-        others = query_all(conn,
-                           "SELECT * FROM movie_files WHERE movie_id = ? AND id <> ? AND missing = 0 "
-                           "AND COALESCE(kind,'local') <> 'online'",
-                           (row["movie_id"], keep_file_id))
+        others = _group_targets(conn, kind, row, target_ids)
         keep_meta = _version_meta(str(row["path"]))
         originals = [o for o in others
                      if _version_meta(str(o["path"])).get("is_original")]
@@ -164,40 +225,97 @@ def resolve_group_checked(conn, kind: str, keep_file_id: int, delete_files: bool
                 "original_files": [{"id": o["id"], "path": o["path"]} for o in originals],
                 "message": "组内存在疑似原版；继续会删除原版，只保留当前版本",
             }
-    removed = resolve_group(conn, kind, keep_file_id, delete_files)
-    return {"ok": True, "removed": removed}
+    res = resolve_group(conn, kind, keep_file_id, delete_files, target_ids)
+    if res.get("reason"):
+        return {"ok": False, "reason": res["reason"], "message": res.get("message") or "",
+                "removed": 0, "failed": []}
+    return {"ok": True, "removed": res["removed"], "failed": res["failed"],
+            "message": res.get("message") or ""}
 
 
-def resolve_group(conn, kind: str, keep_file_id: int, delete_files: bool = False) -> int:
-    """保留 keep_file_id 对应文件，删除同组其余文件（标记 missing，或物理删除）。
-    返回被移除的文件数。"""
+def resolve_group(conn, kind: str, keep_file_id: int, delete_files: bool = False,
+                  target_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """保留 keep_file_id 对应文件，移除同组其余文件（标记 missing，或删除磁盘文件）。
+
+    ``kind='exact'`` 必须带有效内容指纹：``quick_hash=0`` 说明扫描时没算指纹，
+    此时「同体积」根本不代表「同内容」，据此删文件会把正常在库影片删掉，直接拒绝。
+    返回 ``{"removed", "failed", "reason", "message"}``；删除失败的文件保留原记录。
+    """
     row = query_one(conn,
                     "SELECT f.* FROM movie_files f WHERE f.id = ?",
                     (keep_file_id,))
     if not row:
-        return 0
+        return {"removed": 0, "failed": [], "reason": "not_found", "message": "文件不存在"}
     if kind == "exact":
-        others = query_all(conn,
-                           "SELECT * FROM movie_files WHERE size = ? AND quick_hash = ? "
-                           "AND id <> ? AND missing = 0 "
-                           "AND COALESCE(kind,'local') <> 'online'",
-                           (row["size"], row["quick_hash"], keep_file_id))
-    else:  # version
-        others = query_all(conn,
-                           "SELECT * FROM movie_files WHERE movie_id = ? AND id <> ? AND missing = 0 "
-                           "AND COALESCE(kind,'local') <> 'online'",
-                           (row["movie_id"], keep_file_id))
-    removed = 0
+        if not row["quick_hash"]:
+            return {"removed": 0, "failed": [], "reason": "no_quick_hash",
+                    "message": "该文件没有内容指纹，无法判定为完全重复；"
+                               "请先用计算指纹的方式重新扫描后再清理"}
+        if int(row["missing"] or 0):
+            return {"removed": 0, "failed": [], "reason": "keep_missing",
+                    "message": "要保留的文件记录已标记缺失，不能作为去重依据"}
+    from . import roots as roots_mod
+    from .config import load_config
+    others = _group_targets(conn, kind, row, target_ids)
+    cfg = load_config()
+    down = _down_prefixes() if delete_files else []
+    removed, failed = 0, []
     for o in others:
+        path = str(o["path"] or "")
         if delete_files:
-            try:
-                os.remove(o["path"])
-            except OSError:
-                pass
+            if down and roots_mod.under_any(path, down):
+                failed.append({"id": o["id"], "path": path,
+                               "reason": "存储位置当前不可用，已保留记录"})
+                continue
+            reason = _delete_disk_file(path, cfg)
+            if reason:
+                failed.append({"id": o["id"], "path": path, "reason": reason})
+                continue
         conn.execute("UPDATE movie_files SET missing = 1 WHERE id = ?", (o["id"],))
         removed += 1
     conn.commit()
-    return removed
+    return {"removed": removed, "failed": failed, "reason": "",
+            "message": ("有 %d 个文件删除失败，记录已保留" % len(failed)) if failed else ""}
+
+
+def resolve_files(conn, file_ids: List[int], delete_files: bool = False) -> Dict[str, Any]:
+    """按明确的目标文件 ID 清理：只动用户点名的那几条记录。
+
+    劣质片筛查（广告样片 / 低码率 / 损坏缺失）点「清理」走这里，语义是「删掉
+    这一条」，不做任何同体积 / 同番号推断，因此不可能牵连同组的正常文件。
+    磁盘文件按 ``delete_to_recycle_bin`` 走回收站；删除失败时保留数据库记录并
+    返回失败明细，不静默吞掉 OSError。
+    """
+    ids = sorted({int(x) for x in (file_ids or []) if int(x) > 0})
+    if not ids:
+        return {"ok": False, "removed": 0, "failed": [], "message": "没有指定要清理的文件"}
+    from . import roots as roots_mod
+    from . import store
+    from .config import load_config
+    cfg = load_config()
+    down = _down_prefixes() if delete_files else []
+    removed, failed = 0, []
+    for fid in ids:
+        row = query_one(conn, "SELECT * FROM movie_files WHERE id = ?", (fid,))
+        if not row:
+            continue
+        path = str(row["path"] or "")
+        if delete_files:
+            if down and roots_mod.under_any(path, down):
+                failed.append({"id": fid, "path": path,
+                               "reason": "存储位置当前不可用，已保留记录"})
+                continue
+            reason = _delete_disk_file(path, cfg)
+            if reason:
+                failed.append({"id": fid, "path": path, "reason": reason})
+                continue
+        conn.execute("DELETE FROM movie_files WHERE id = ?", (fid,))
+        removed += 1
+    if removed:
+        store.delete_empty_movies(conn)  # 文件记录清空后连带清掉空影片
+    conn.commit()
+    return {"ok": not failed, "removed": removed, "failed": failed,
+            "message": ("有 %d 个文件删除失败，记录已保留" % len(failed)) if failed else ""}
 
 
 def scan(conn) -> Dict[str, Any]:
