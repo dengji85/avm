@@ -122,7 +122,7 @@ async function play(e) {
         referrerpolicy="no-referrer"
         alt=""
         @load="(e) => { loaded = true }"
-        @error="(e) => { loaded = true; coverFallback(e); e.target.classList.add('is-fallback') }"
+        @error="(e) => { loaded = true; coverFallback(e) }"
       />
       <div v-if="!loaded" class="skeleton abs"></div>
 

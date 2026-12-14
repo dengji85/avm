@@ -271,7 +271,12 @@ def resolve_group(conn, kind: str, keep_file_id: int, delete_files: bool = False
             if reason:
                 failed.append({"id": o["id"], "path": path, "reason": reason})
                 continue
-        conn.execute("UPDATE movie_files SET missing = 1 WHERE id = ?", (o["id"],))
+        # 记下首次缺失时间：否则 prune_missing 会当成「刚发现」一直跳过，
+        # 去重清理掉的记录永远留库（宽限期到了也不会被自动清理）。
+        conn.execute(
+            "UPDATE movie_files SET missing = 1, "
+            "missing_since = COALESCE(NULLIF(missing_since, ''), datetime('now','localtime')) "
+            "WHERE id = ?", (o["id"],))
         removed += 1
     conn.commit()
     return {"removed": removed, "failed": failed, "reason": "",

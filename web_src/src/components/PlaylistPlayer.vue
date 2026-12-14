@@ -5,6 +5,7 @@ const VideoPlayer = defineAsyncComponent(() => import('./VideoPlayer.vue'))
 import { coverThumbUrl as thumbUrl, setCollectionPlayhead } from '../api.js'
 import { state, closePlayQueue } from '../state.js'
 import { t } from '../i18n/index.js'
+import { coverFallback } from '../utils.js'
 
 /* 全局播放队列：数据源为 state.playQueue（跨视图保留、单一数据源） */
 
@@ -257,7 +258,7 @@ watch(() => state.playQueue.open, (open) => {
             @keydown.space.prevent="jumpFiltered(it.oi)"
           >
             <span class="pl-thumb-wrap">
-              <img v-if="it.m.id" :src="thumbUrl(it.m.id, 200)" class="pl-thumb" alt="" />
+              <img v-if="it.m.id" :src="thumbUrl(it.m.id, 200)" class="pl-thumb" alt="" @error="coverFallback" />
               <div v-else class="pl-thumb ph">▶</div>
               <span v-if="it.oi === displayedIdx" class="pl-now">▸</span>
             </span>

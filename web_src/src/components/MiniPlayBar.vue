@@ -2,6 +2,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { state, clearPlayQueue } from '../state.js'
 import { coverThumbUrl } from '../api.js'
+import { coverFallback } from '../utils.js'
 
 const props = defineProps({
   item: { type: Object, default: null },
@@ -64,7 +65,7 @@ onBeforeUnmount(() => {
       @mouseenter="onEnter"
       @mouseleave="onLeave"
     >
-      <img v-if="cover" :src="cover" class="mpb-thumb" alt="" />
+      <img v-if="cover" :src="cover" class="mpb-thumb" alt="" @error="coverFallback" />
       <div v-else class="mpb-thumb ph">▶</div>
       <div class="mpb-meta">
         <div class="mpb-code ellipsis">{{ item.code || item.title }}</div>
@@ -83,7 +84,7 @@ onBeforeUnmount(() => {
       :title="item.code || item.title"
       @click="resume"
     >
-      <span v-if="cover" class="mpb-dot-thumb"><img :src="cover" alt="" /></span>
+      <span v-if="cover" class="mpb-dot-thumb"><img :src="cover" alt="" @error="coverFallback" /></span>
       <span class="mpb-dot-ico">▶</span>
     </button>
   </transition>
