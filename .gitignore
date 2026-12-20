@@ -18,6 +18,7 @@ tools/*
 !tools/build_opencv_zip.py
 !tools/build_ext_bundle.py
 !tools/agent_eval.py
+!tools/check_privacy_idle.py
 
 # ----- 构建 / 打包产物 -----
 dist/

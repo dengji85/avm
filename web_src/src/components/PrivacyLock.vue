@@ -22,7 +22,8 @@ const { t } = useI18n()
 const UNLOCKED_KEY = 'avm_privacy_unlocked'
 
 const DEFAULT_CFG = {
-  idle_lock_minutes: 10,
+  // 配置尚未从服务端取到时禁止空闲锁：宁可不锁，也不能按猜测值误锁。
+  idle_lock_minutes: 0,
   lock_unlock: 'token',
   panic_key: 'Ctrl+Shift+H',
   neutral_title: true,
@@ -31,6 +32,8 @@ const DEFAULT_CFG = {
 }
 
 const cfg = ref({ ...DEFAULT_CFG })
+let cfgLoaded = false   // 只有成功读到服务端配置后，空闲锁才可生效
+let cfgLoading = null  // 并发调用 loadCfg 时共用同一次请求
 const locked = ref(false)          // 服务端锁定的本地镜像
 const lockedSince = ref(0)         // 锁定开始时间（服务端时间戳）
 const reason = ref('idle')         // idle / panic / start / server
@@ -106,19 +109,7 @@ function applyState(st) {
     markLocked(true)
     pauseAll(true)
   } else if (!st.locked) {
-    if (locked.value) {
-      markLocked(false)
-      locked.value = false
-      lockedSince.value = 0
-      // 其它标签页 / 其它设备解锁时，本页同步解除遮挡：把锁定期间被暂停、静音的视频
-      // 恢复回来，并刷新视图（锁定期间内容接口返回 423，视图数据是空的）。
-      // 原先只置 locked=false，会出现「遮挡层没了，但播放器一直停着」的状态。
-      secret.value = ''
-      resumePlayback()
-      window.dispatchEvent(new CustomEvent('avm-refresh'))
-    } else {
-      locked.value = false
-    }
+    resetAfterUnlock()
   }
 }
 
@@ -129,6 +120,8 @@ async function syncState() {
 /* ---------------------------------------------------------------- 触发锁定 */
 async function lockNow(why) {
   if (locked.value) return
+  // 空闲锁必须基于服务端配置；配置没读到时绝不按默认值锁。
+  if (why === 'idle' && (!cfgLoaded || (Number(cfg.value.idle_lock_minutes) || 0) <= 0)) return
   reason.value = why
   locked.value = true      // 先本地遮挡（即时反馈），再落服务端状态
   lockedSince.value = Date.now() / 1000
@@ -141,17 +134,30 @@ async function lockNow(why) {
 }
 
 /* ---------------------------------------------------------------- 解锁 */
+/** 解锁后的统一收尾：重置空闲计时、恢复播放、重新拉配置（锁定时 /api/config 是 423）。 */
+async function resetAfterUnlock() {
+  if (locked.value) {
+    markLocked(false)
+    locked.value = false
+    lockedSince.value = 0
+    // 不整页刷新：保留播放器、播放进度与播放队列，只恢复播放，
+    // 并广播刷新让视图重新拉取数据（锁定期间内容接口返回 423）。
+    secret.value = ''
+    lastActivity = Date.now()
+    resumePlayback()
+    window.dispatchEvent(new CustomEvent('avm-refresh'))
+    // 锁定时 /api/config 是 423，解锁后必须重拉；等它完成再放开计时器
+    await loadCfg()
+  } else {
+    locked.value = false
+  }
+}
+
 async function doUnlock(credential) {
   await privacyUnlock(credential)
-  locked.value = false
-  secret.value = ''
   // 记住"本次浏览器会话已解锁"：否则开了「启动即遮挡」时，刷新后会立刻再次遮挡
   try { sessionStorage.setItem(UNLOCKED_KEY, '1') } catch (e) { /* 忽略 */ }
-  // 不整页刷新：保留播放器、播放进度与播放队列，只恢复播放，
-  // 并广播刷新让视图重新拉取数据（锁定期间内容接口返回 423）。
-  markLocked(false)
-  resumePlayback()
-  window.dispatchEvent(new CustomEvent('avm-refresh'))
+  await resetAfterUnlock()
 }
 
 async function tryUnlock() {
@@ -174,8 +180,9 @@ async function tryUnlock() {
 function bump() { lastActivity = Date.now() }
 
 function tick() {
+  if (!cfgLoaded || locked.value) return
   const mins = Number(cfg.value.idle_lock_minutes) || 0
-  if (mins <= 0 || locked.value) return
+  if (mins <= 0) return
   if (videoPlaying()) { lastActivity = Date.now(); return } // 看片中不算空闲
   if (Date.now() - lastActivity >= mins * 60000) lockNow('idle')
 }
@@ -217,13 +224,24 @@ function onVisibility() {
 }
 
 async function loadCfg() {
-  try {
-    const c = await getConfig()
-    cfg.value = Object.assign({ ...DEFAULT_CFG }, (c && c.privacy) || {})
-    hotkey = parseHotkey(cfg.value.panic_key)
-    // 注意：标题由 App.vue 统一设置（品牌名 + privacy.site_subtitle 后缀），
-    // 这里不要覆盖，否则会把用户自定义的混淆后缀冲掉。
-  } catch (e) { /* 锁定或离线时沿用默认值（不影响解锁） */ }
+  if (cfgLoading) return cfgLoading
+  cfgLoading = (async () => {
+    try {
+      const c = await getConfig()
+      cfg.value = Object.assign({ ...DEFAULT_CFG }, (c && c.privacy) || {})
+      hotkey = parseHotkey(cfg.value.panic_key)
+      cfgLoaded = true
+      // 配置刚到达时重新计时：拉取期间的时间不算用户空闲
+      lastActivity = Date.now()
+      // 注意：标题由 App.vue 统一设置（品牌名 + privacy.site_subtitle 后缀），
+      // 这里不要覆盖，否则会把用户自定义的混淆后缀冲掉。
+    } catch (e) {
+      // 锁定 / 离线时 /api/config 返回 423。此时必须停用空闲锁，
+      // 否则解锁后会沿用 DEFAULT_CFG 的猜测值，出现「刚解锁马上又锁」。
+      cfgLoaded = false
+    }
+  })()
+  try { return await cfgLoading } finally { cfgLoading = null }
 }
 
 function onPrivacyChanged() { loadCfg() } // 设置页改动隐私配置后立即生效
@@ -251,6 +269,8 @@ onMounted(async () => {
 
 function pausedSync() {
   locked.value = true
+  // 接口 423 发现的锁定没有走 lockNow()，这里补一个起点，锁定时长提示才准确
+  if (!lockedSince.value) lockedSince.value = Date.now() / 1000
   markLocked(true)
   pauseAll(true)
 }

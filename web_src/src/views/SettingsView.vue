@@ -134,7 +134,7 @@ const cfg = reactive({
     auto_failover: true, stale_ttl_hours: 6,
   },
   privacy: {
-    idle_lock_minutes: 10, lock_unlock: 'token', panic_key: 'Ctrl+Shift+H',
+    idle_lock_minutes: 0, lock_unlock: 'token', panic_key: 'Ctrl+Shift+H',
     neutral_title: true, pause_when_hidden: true, lock_on_start: false,
     site_subtitle: '',
   },
@@ -463,7 +463,7 @@ async function load() {
     // 隐私保护（桌面防窥）
     cfg.privacy = Object.assign(
       {
-        idle_lock_minutes: 10, lock_unlock: 'token', panic_key: 'Ctrl+Shift+H',
+        idle_lock_minutes: 0, lock_unlock: 'token', panic_key: 'Ctrl+Shift+H',
         neutral_title: true, pause_when_hidden: true, lock_on_start: false,
         site_subtitle: '',
       },
