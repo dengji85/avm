@@ -29,6 +29,29 @@ function onDiscreet() {
   toast(t(on ? 'nav.discreetOnToast' : 'nav.discreetOffToast'), 'ok', 1800)
 }
 
+/* 右上角「⋯」菜单：收纳上手指南 / 主题 / 防窥 / 退出登录（低频项不再各占一个图标） */
+const meOpen = ref(false)
+const meEl = ref(null)
+function toggleMe() {
+  meOpen.value = !meOpen.value
+  if (meOpen.value) state.taskPanelOpen = false
+}
+function openGuide() {
+  meOpen.value = false
+  state.guideOpen = true
+}
+function onDiscreetFromMenu() {
+  onDiscreet()
+  meOpen.value = false
+}
+async function doLogoutFromMenu() {
+  meOpen.value = false
+  await doLogout()
+}
+function onDocClick(e) {
+  if (meOpen.value && meEl.value && !meEl.value.contains(e.target)) meOpen.value = false
+}
+
 const semantic = ref(false)       // 语义搜索模式
 const semanticBusy = ref(false)
 const semanticActive = ref(false) // 当前是否为语义搜索结果
@@ -87,13 +110,15 @@ function clearKw() {
   searchEl.value && searchEl.value.focus()
 }
 
-/* 全局快捷键：/ 或 Ctrl+K 聚焦搜索，Esc 失焦 */
+/* 全局快捷键：/ 或 Ctrl+K 聚焦搜索，Esc 失焦 / 关闭菜单 */
 function onKey(e) {
   const tag = (e.target.tagName || '').toLowerCase()
   const typing = tag === 'input' || tag === 'textarea' || e.target.isContentEditable
   if ((e.key === '/' && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
     e.preventDefault()
     searchEl.value && searchEl.value.focus()
+  } else if (e.key === 'Escape' && meOpen.value) {
+    meOpen.value = false
   } else if (e.key === 'Escape' && document.activeElement === searchEl.value) {
     searchEl.value.blur()
   }
@@ -128,6 +153,7 @@ function goSubscriptions() {
 
 onMounted(() => {
   window.addEventListener('keydown', onKey)
+  document.addEventListener('click', onDocClick)
   document.addEventListener('visibilitychange', onSubVisible)
   refreshAi()
   refreshSession()
@@ -136,6 +162,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
+  document.removeEventListener('click', onDocClick)
   document.removeEventListener('visibilitychange', onSubVisible)
   if (subTimer) clearInterval(subTimer)
 })
@@ -145,7 +172,6 @@ function goMaintenance() {
   state.taskPanelOpen = false
   state.view = 'maintenance'
 }
-const themeIcon = computed(() => (state.theme === 'dark' ? '☾' : '☀'))
 
 // 一级 Tab 仅含核心内容入口（3 个），窄屏亦常驻；所有次级功能收进「全部」下拉 + ☰ 抽屉
 const navTabsVisible = computed(() => NAV_TABS)
@@ -451,13 +477,47 @@ async function setScrapeFilter(taskId, f) {
         </div>
       </div>
 
-      <button class="btn ghost icon" @click="state.guideOpen = true" :data-tip="$t('guide.help')">?</button>
-      <button v-if="canLogout" class="btn ghost icon" @click="doLogout" :data-tip="$t('nav.logout')">⎋</button>
-      <button class="btn ghost icon" @click="toggleTheme" :data-tip="state.theme === 'dark' ? $t('nav.themeLight') : $t('nav.themeDark')">{{ themeIcon }}</button>
-      <button class="btn ghost icon" :class="{ active: state.discreet }" @click="onDiscreet" :data-tip="state.discreet ? $t('nav.discreetOff') : $t('nav.discreetOn')" :aria-pressed="state.discreet">
-        <svg v-if="state.discreet" class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 6.2A10.4 10.4 0 0 1 12 6c6.4 0 10 6 10 6a17.7 17.7 0 0 1-3.2 3.9M6.3 6.6C3.6 8.4 2 12 2 12s3.6 6 10 6c1.6 0 3-.3 4.3-.9"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
-        <svg v-else class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/></svg>
-      </button>
+      <!-- 低频项收进「⋯」菜单：上手指南 / 主题 / 防窥 / 退出登录 -->
+      <div ref="meEl" class="me-wrap">
+        <button
+          class="btn ghost icon me-btn"
+          :class="{ active: state.discreet }"
+          @click="toggleMe"
+          :data-tip="meOpen ? undefined : $t('nav.moreActions')"
+          aria-haspopup="menu"
+          :aria-expanded="meOpen"
+        >
+          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/></svg>
+        </button>
+        <transition name="me">
+          <div v-if="meOpen" class="me-pop" role="menu" @click.stop>
+            <button class="me-item" role="menuitem" @click="openGuide">
+              <span class="me-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.6 2.6 0 1 1 3.6 2.5c-.7.4-1.2 1-1.2 1.8"/><circle cx="12" cy="17" r=".7" fill="currentColor" stroke="none"/></svg></span>
+              <span class="me-label">{{ $t('guide.help') }}</span>
+            </button>
+            <button class="me-item" role="menuitem" @click="toggleTheme">
+              <span class="me-ico">
+                <svg v-if="state.theme === 'dark'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8z"/></svg>
+                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+              </span>
+              <span class="me-label">{{ $t('nav.theme') }}</span>
+              <span class="me-val">{{ state.theme === 'dark' ? $t('settings.themeDark') : $t('settings.themeLight') }}</span>
+            </button>
+            <button class="me-item" role="menuitemcheckbox" :aria-checked="state.discreet" @click="onDiscreetFromMenu">
+              <span class="me-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/></svg></span>
+              <span class="me-label">{{ $t('nav.discreet') }}</span>
+              <span class="me-switch" :class="{ on: state.discreet }"></span>
+            </button>
+            <template v-if="canLogout">
+              <div class="me-sep"></div>
+              <button class="me-item danger" role="menuitem" @click="doLogoutFromMenu">
+                <span class="me-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg></span>
+                <span class="me-label">{{ $t('nav.logout') }}</span>
+              </button>
+            </template>
+          </div>
+        </transition>
+      </div>
       <button class="btn ghost icon" :class="{ active: state.view === 'settings' }" @click="state.view = 'settings'" :data-tip="$t('nav.settings')"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
     </div>
   </header>
@@ -556,8 +616,56 @@ async function setScrapeFilter(taskId, f) {
 .task-btn .ico { font-size: 15px; }
 .task-btn .pctn { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 
-/* 任务中心按钮在最右侧，tooltip 改为右对齐，避免超出视口被裁切 */
+/* 任务中心按钮 tooltip 改为右对齐，避免超出视口被裁切 */
 .task-btn[data-tip]::after { left: auto; right: 0; transform: none; }
+
+/* 右上角「⋯」菜单（上手指南 / 主题 / 防窥 / 退出登录） */
+.me-wrap { position: relative; }
+.me-btn[data-tip]::after { left: auto; right: 0; transform: none; }
+.me-pop {
+  position: absolute; top: calc(100% + 8px); right: 0;
+  z-index: 70;
+  min-width: 212px;
+  padding: 6px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--sh-3);
+}
+.me-item {
+  width: 100%; display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border: 0; background: none; border-radius: var(--r-sm);
+  color: var(--c-text-2); font: inherit; font-size: var(--fs-sm);
+  cursor: pointer; text-align: left; white-space: nowrap;
+}
+.me-item:hover { background: var(--c-surface-3); color: var(--c-text); }
+.me-ico {
+  width: 18px; height: 18px; flex: none;
+  display: grid; place-items: center; color: var(--c-text-3);
+}
+.me-ico svg { width: 17px; height: 17px; display: block; }
+.me-item:hover .me-ico { color: var(--c-text); }
+.me-label { flex: 1; }
+.me-val { font-size: var(--fs-xs); color: var(--c-text-3); }
+.me-sep { height: 1px; margin: 5px 4px; background: var(--c-line); }
+.me-item.danger { color: var(--c-danger, #e5484d); }
+.me-item.danger:hover { background: color-mix(in srgb, var(--c-danger, #e5484d) 14%, transparent); color: var(--c-danger, #e5484d); }
+.me-item.danger .me-ico, .me-item.danger:hover .me-ico { color: inherit; }
+.me-switch {
+  width: 28px; height: 16px; flex: none; position: relative;
+  border-radius: 999px; background: var(--c-surface-3);
+  border: 1px solid var(--c-line-strong);
+  transition: background .15s, border-color .15s;
+}
+.me-switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px;
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--c-text-3); transition: transform .15s, background .15s;
+}
+.me-switch.on { background: var(--c-primary); border-color: var(--c-primary); }
+.me-switch.on::after { transform: translateX(12px); background: #fff; }
+.me-enter-active, .me-leave-active { transition: opacity .12s, transform .12s; }
+.me-enter-from, .me-leave-to { opacity: 0; transform: translateY(-4px); }
 
 .pop-catcher { position: fixed; inset: 0; z-index: 40; }
 
