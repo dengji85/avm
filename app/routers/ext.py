@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""扩展组件路由：状态 / 安装 / 离线导入 / 取消 / 自检 / 卸载。
+"""扩展组件路由：状态 / 更新检查 / 一键装齐 / 安装 / 离线导入 / 取消 / 自检 / 卸载。
 
 从 api.py 拆出（阶段 2 试点）：逻辑都在 ext_components 里，这里只做参数与错误映射。
 """
@@ -143,6 +143,42 @@ def ext_status() -> Dict[str, Any]:
     """全部可选组件（ffmpeg / ASR 依赖 / 模型）的检测状态与当前安装任务。"""
     from .. import ext_components
     return ext_components.status()
+
+
+@router.get("/ext/updates")
+def ext_updates(refresh: bool = False) -> Dict[str, Any]:
+    """对照远端组件清单（bundle-latest.json）返回各组件最新版本与是否有更新。
+
+    只比对版本，不下载任何包；远端不可达时返回 ok=false，不阻塞本地操作。
+    """
+    from .. import ext_components
+    return ext_components.updates(force=refresh)
+
+
+@router.post("/ext/install-all")
+def ext_install_all() -> Dict[str, Any]:
+    """一键装齐（新用户推荐）：下载整合包（校验 SHA256）→ 导入，已最新组件跳过。
+
+    进度走 /ext/task 的任务通道（cid='bundle'），与手动导入整合包一致。
+    """
+    from .. import ext_components
+    try:
+        return ext_components.install_all()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e.args[0] if e.args else str(e)))
+
+
+@router.post("/ext/update")
+def ext_update_all() -> Dict[str, Any]:
+    """增量更新：只下载有变化的组件独立包（不重新下载整个整合包）。
+
+    进度走 /ext/task 的任务通道（cid='update'）。
+    """
+    from .. import ext_components
+    try:
+        return ext_components.update_all()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e.args[0] if e.args else str(e)))
 
 
 @router.get("/ext/task")

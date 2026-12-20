@@ -6,7 +6,10 @@
 
 产物（写入 --out，默认 dist/）：
     AVM-ext-bundle-<platform>-<date>.zip
-    AVM-ext-bundle-<platform>-<date>.zip.sha256
+    bundle-latest.json             ← 指针 + 组件清单（各组件版本与独立包 file/size/sha256）
+    ffmpeg-<platform>.zip          ← FFmpeg 独立包（增量更新只下它）
+    asr-libs-cp311-win64.zip       ← 语音识别依赖独立包（复用 / 新打）
+    opencv-libs-cp311-win64.zip    ← 人脸定位运行库独立包（复用 / 新打）
 
 zip 结构（由 manifest.json 描述，应用端 import_bundle 据此分流）：
     manifest.json
@@ -40,7 +43,8 @@ sys.path.insert(0, str(ROOT))
 
 from app import metatube                      # noqa: E402
 from app.ext_components import (              # noqa: E402
-    FFMPEG_SOURCES, _download, _extract, _find_file,
+    ASR_LIBS_VERSION, FFMPEG_SOURCES, _cv2_version_from_dir, _download,
+    _extract, _ffmpeg_version, _find_file,
 )
 
 GH_MIRRORS = ("https://ghfast.top/", "https://gh-proxy.com/", "")
@@ -98,6 +102,29 @@ def pip_target(target: Path, pkgs, mirror: bool):
     if mirror:
         cmd += ["-i", PYPI_MIRROR]
     run(cmd)
+
+
+def zip_dir(src: Path, dest: Path) -> None:
+    """把目录压成 zip（根目录即 src 内容，不含外层目录名）。"""
+    if dest.exists():
+        dest.unlink()
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for dirpath, dirnames, files in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for f in files:
+                if f.endswith((".pyc", ".pyo")):
+                    continue
+                p = Path(dirpath) / f
+                zf.write(p, p.relative_to(src).as_posix())
+
+
+def file_meta(path: Path) -> dict:
+    """资产元信息：文件名 / 大小 / SHA256（应用端下载后据此校验）。"""
+    return {
+        "file": path.name,
+        "size": path.stat().st_size,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
 
 
 def main():
@@ -158,7 +185,14 @@ def main():
                 print("  ffmpeg 源失败：", str(e)[:140])
         if not done:
             raise SystemExit("ffmpeg 全部下载源失败")
-    comps["ffmpeg"] = {"dir": "ffmpeg", "version": ""}
+    ff_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    ff_ver = _ffmpeg_version(str(fdir / ff_name))
+    if not ff_ver:
+        raise SystemExit("ffmpeg 无法运行，无法读取版本")
+    comps["ffmpeg"] = {"dir": "ffmpeg", "version": ff_ver}
+    ff_zip = out / ("ffmpeg-%s.zip" % plat_tag())
+    zip_dir(fdir, ff_zip)
+    print("  已生成独立包", ff_zip.name)
 
     # ---- asr-libs（优先复用 dist 里已发布的 zip）----
     print("\n== asr-libs ==")
@@ -170,7 +204,9 @@ def main():
         print("  复用已打好的", asr_zip.name)
     else:
         pip_target(adir, ["faster-whisper==1.2.1", "ctranslate2==4.5.0"], args.mirror)
-    comps["asr-libs"] = {"dir": "asr-libs", "version": "faster-whisper 1.2.1"}
+        zip_dir(adir, asr_zip)
+        print("  已生成", asr_zip.name)
+    comps["asr-libs"] = {"dir": "asr-libs", "version": ASR_LIBS_VERSION}
 
     # ---- opencv（人脸定位运行库）----
     print("\n== opencv-libs ==")
@@ -182,7 +218,10 @@ def main():
         print("  复用已打好的", oc_zip.name)
     else:
         pip_target(odir, ["opencv-python-headless>=4.5.4", "numpy"], args.mirror)
-    comps["facedet"] = {"dir": "opencv-libs", "version": "opencv-libs"}
+        zip_dir(odir, oc_zip)
+        print("  已生成", oc_zip.name)
+    oc_ver = _cv2_version_from_dir(str(odir)) or "opencv-libs"
+    comps["facedet"] = {"dir": "opencv-libs", "version": oc_ver}
 
     # ---- metatube（优先复用本地组件目录里的二进制；没有才镜像下载）----
     print("\n== metatube ==")
@@ -255,13 +294,22 @@ def main():
     h = hashlib.sha256(dest.read_bytes()).hexdigest()
 
     # 指针文件：组件更新时只替换 Release 里的 zip 与这个 json，应用端无需改代码。
-    # sha256 写在这里——GitHub 资产详情页虽有 digest，但应用端自动下载时用 json 对照更直接。
+    # schema 2：顶层仍是整合包指针（新用户一键装齐用），components 给出各组件
+    # 最新版本与独立包（老用户增量更新只下变化的那个 zip，并校验 sha256）。
     info = {
+        "schema": 2,
+        "bundle": 1,
         "file": dest.name,
         "sha256": h,
         "size": dest.stat().st_size,
         "date": manifest["created"],
         "platform": manifest["platform"],
+        "components": {
+            "ffmpeg": dict(file_meta(ff_zip), version=ff_ver),
+            "asr-libs": dict(file_meta(asr_zip), version=ASR_LIBS_VERSION),
+            "facedet": dict(file_meta(oc_zip), version=oc_ver),
+            "metatube": {"version": metatube.VERSION, "file": "", "size": 0, "sha256": ""},
+        },
     }
     (out / "bundle-latest.json").write_text(
         json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -270,7 +318,9 @@ def main():
     print("SHA256:", h)
     print("\n发布（一次上传，长期有效——放 ext-bundle 固定 tag，与应用发版解耦）：")
     print("  1. %s" % dest.name)
-    print("  2. bundle-latest.json   ← 指针；以后组件更新只替换 zip 和它，应用不用动")
+    print("  2. bundle-latest.json   ← 指针 + 组件清单；以后组件更新只替换 zip 和它，应用不用动")
+    print("  3. %s（FFmpeg 独立包，增量更新用）" % ff_zip.name)
+    print("  4. %s / %s（若本次新生成也需上传）" % (asr_zip.name, oc_zip.name))
     print("  首次创建：Releases → New release → tag 填 ext-bundle")
     shutil.rmtree(WORK, ignore_errors=True)
     shutil.rmtree(arch, ignore_errors=True)

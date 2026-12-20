@@ -485,6 +485,9 @@ export const aiSimilar = (id, limit = 5) => get(`/ai/similar/${id}`, { limit })
 export const aiAsrStatus = () => get('/ai/asr/status')
 /* 可选扩展组件（ffmpeg / 语音识别依赖 / 模型） */
 export const extStatus = () => get('/ext/status')
+export const extUpdates = (refresh = false) => get('/ext/updates', { refresh: refresh ? 1 : undefined })
+export const extInstallAll = () => post('/ext/install-all', {})
+export const extUpdateAll = () => post('/ext/update', {})
 export const extTask = () => get('/ext/task')
 /* 服务端可访问的离线包（同机选择免上传；NAS 共享目录同样适用） */
 export const extPackages = (dir = '') => get('/ext/packages' + (dir ? `?dir=${encodeURIComponent(dir)}` : ''))

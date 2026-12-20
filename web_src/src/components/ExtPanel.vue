@@ -7,19 +7,86 @@
               <button class="btn tiny ghost" :disabled="ext.loading" @click="loadExt">
                 {{ $t('aiCenter.extRecheck') }}
               </button>
-              <button class="btn tiny ghost" @click="startImport('bundle')">
+              <button class="btn tiny ghost" :disabled="upd.loading" @click="checkUpdates(true)">
+                {{ upd.loading ? $t('aiCenter.extCheckingUpdates') : $t('aiCenter.extCheckUpdates') }}
+              </button>
+              <button class="btn tiny ghost" :disabled="task.running" @click="startImport('bundle')">
                 {{ $t('aiCenter.extBundleBtn') }}
               </button>
             </div>
           </div>
+          <p v-if="upd.checked && !upd.ok" class="hint ext-upd-err">
+            {{ $t('aiCenter.extUpdatesFailed', { msg: upd.error }) }}
+          </p>
+          <p v-else-if="upd.ok && ext.components.length && !missingBundle.length && !updatableIds.length"
+             class="hint ext-upd-ok">
+            {{ $t('aiCenter.extAllLatest', { date: upd.date || '-' }) }}
+          </p>
+
+          <!-- 新用户：一键装齐全部组件（整合包不含语音模型，模型单独安装） -->
+          <div v-if="upd.ok && missingBundle.length" class="aic-card ext-quick">
+            <div class="aic-card-head">
+              <strong>{{ $t('aiCenter.extQuickTitle') }}</strong>
+              <span v-if="upd.bundle.size" class="hint">≈ {{ fmtSize(upd.bundle.size) }}</span>
+            </div>
+            <p class="hint">{{ $t('aiCenter.extQuickDesc', { size: upd.bundle.size ? fmtSize(upd.bundle.size) : '~224 MB' }) }}</p>
+            <p class="hint">{{ $t('aiCenter.extQuickModelNote') }}</p>
+            <div class="aic-bar-ops ext-ops">
+              <button class="btn tiny primary" :disabled="task.running" @click="installAll">
+                {{ $t('aiCenter.extInstallAll', { n: missingBundle.length }) }}
+              </button>
+              <button class="btn tiny ghost" :disabled="task.running" @click="startImport('bundle')">
+                {{ $t('aiCenter.extBundleBtn') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 老用户升级：只更新有变化的组件 -->
+          <div v-else-if="upd.ok && updatableIds.length" class="aic-card ext-quick">
+            <div class="aic-card-head">
+              <strong>{{ $t('aiCenter.extUpdateTitle', { n: updatableIds.length }) }}</strong>
+              <span v-if="updateBytes" class="hint">≈ {{ fmtSize(updateBytes) }}</span>
+            </div>
+            <p class="hint">{{ $t('aiCenter.extUpdateDesc', { list: updatableNames }) }}</p>
+            <div class="aic-bar-ops ext-ops">
+              <button class="btn tiny primary" :disabled="task.running" @click="updateAll">
+                {{ $t('aiCenter.extUpdateAll', { n: updatableIds.length }) }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 批量任务（一键装齐 / 全部更新）进度：不挂在某张组件卡上 -->
+          <div v-if="isBulkTask" class="aic-card ext-bulk">
+            <div class="aic-card-head">
+              <strong>{{ bulkTaskTitle }}</strong>
+              <span class="spacer"></span>
+              <button class="btn tiny ghost" @click="cancelExt">{{ $t('aiCenter.extCancel') }}</button>
+            </div>
+            <div class="ext-progress">
+              <div class="ext-bar">
+                <div class="ext-bar-in" :style="{ width: taskPercent + '%' }"
+                     :class="{ indet: !task.total }"></div>
+              </div>
+              <span class="hint">
+                {{ task.message }}<template v-if="task.total">
+                  · {{ fmtSize(task.downloaded) }} / {{ fmtSize(task.total) }}</template>
+              </span>
+            </div>
+            <div v-if="task.log && task.log.length" class="ext-log">
+              <div v-for="(l, i) in task.log" :key="i">{{ l }}</div>
+            </div>
+          </div>
+
           <template v-for="g in groups" :key="g.key">
             <div class="ext-group-head">{{ $t('aiCenter.extGroup.' + g.key) }}</div>
+            <p v-if="g.key === 'speech'" class="hint ext-group-hint">{{ $t('aiCenter.extSpeechHint') }}</p>
             <div v-for="c in g.items" :key="c.id" class="aic-card"
                  :class="{ 'aic-hl': state.extHighlight === c.id }">
             <div class="aic-card-head">
               <strong>{{ $t('aiCenter.extName.' + c.id) }}</strong>
               <span class="aic-badge" :class="c.state">{{ extStateText(c) }}</span>
-              <span v-if="c.version" class="hint">{{ c.version }}</span>
+              <span v-if="isOutdated(c.id)" class="aic-badge update">{{ $t('aiCenter.extState.update') }}</span>
+              <span v-if="c.version" class="hint">{{ c.version }}<template v-if="isOutdated(c.id) && remoteVer(c.id)"> → {{ remoteVer(c.id) }}</template></span>
               <span class="spacer"></span>
               <span v-if="c.size" class="hint">{{ fmtSize(c.size) }}</span>
             </div>
@@ -92,9 +159,13 @@
               </div>
             </div>
             <div v-else class="aic-bar-ops ext-ops">
-              <button v-if="c.state !== 'ready'" class="btn tiny" @click="installExt(c.id)">
+              <button v-if="c.state !== 'ready' && !c.manual_only" class="btn tiny" @click="installExt(c.id)">
                 {{ $t('aiCenter.extInstall') }}
               </button>
+              <button v-if="c.state === 'ready' && isOutdated(c.id)" class="btn tiny" @click="installExt(c.id)">
+                {{ $t('aiCenter.extUpdate') }}
+              </button>
+              <span v-if="c.state !== 'ready' && c.manual_only" class="hint">{{ $t('aiCenter.extManualOnly') }}</span>
               <button class="btn tiny ghost" @click="startImport(c.id)">
                 {{ $t('aiCenter.extImport') }}
               </button>
@@ -244,12 +315,18 @@ import { state } from '../state.js'
 import {
   extCancel, extImport, extBundleImport, extInstall, extSelftest, extStatus, extTask, extUninstall, getConfig, putConfig,
   extUpload, extBundleUpload, extUploadWithProgress, extPackages,
+  extUpdates, extInstallAll, extUpdateAll,
   mtStart, mtStop, mtTest,
 } from '../api.js'
 import { t } from '../i18n/index.js'
 import { confirmDialog, toast } from '../utils.js'
 
 const ext = reactive({ components: [], ext_dir: '', container: false, pip: false, loading: false })
+/* 远端组件清单（bundle-latest.json）：各组件最新版本 / 是否有更新 / 整合包大小 */
+const upd = reactive({
+  loading: false, checked: false, ok: false, error: '', date: '',
+  bundle: { file: '', size: 0 }, components: {}, updatable: [],
+})
 const ffPath = ref('')
 const extFf = computed(() => ext.components.find((c) => c.id === 'ffmpeg') || {})
 const task = reactive({
@@ -265,6 +342,73 @@ const GROUP_ORDER = ['basic', 'speech', 'scraper']
 const groups = computed(() => GROUP_ORDER
   .map((key) => ({ key, items: ext.components.filter((c) => (c.group || 'basic') === key) }))
   .filter((g) => g.items.length))
+
+/* ---------- 一键装齐 / 增量更新：按远端清单判断缺什么、哪些有更新 ---------- */
+const BUNDLE_IDS = ['ffmpeg', 'asr-libs', 'facedet', 'metatube']   // 整合包内含的组件（不含语音模型）
+const missingBundle = computed(() => {
+  if (!ext.components.length) return []
+  return BUNDLE_IDS.filter((id) => {
+    const c = ext.components.find((x) => x.id === id)
+    return c && c.state !== 'ready'
+  })
+})
+const updatableIds = computed(() => upd.updatable || [])
+const updateBytes = computed(() => updatableIds.value
+  .reduce((n, id) => n + Number((upd.components[id] || {}).size || 0), 0))
+const updatableNames = computed(() => updatableIds.value
+  .map((id) => t('aiCenter.extName.' + id)).join(', '))
+const isBulkTask = computed(() => task.running && !ext.components.some((c) => c.id === task.cid))
+const bulkTaskTitle = computed(() => (task.cid === 'update'
+  ? t('aiCenter.extTaskUpdate') : t('aiCenter.extTaskBundle')))
+function isOutdated(cid) {
+  return !!(upd.components[cid] && upd.components[cid].outdated)
+}
+function remoteVer(cid) {
+  return (upd.components[cid] && upd.components[cid].version) || ''
+}
+
+async function checkUpdates(force = false) {
+  if (upd.loading) return
+  upd.loading = true
+  try {
+    const r = await extUpdates(force)
+    upd.checked = true
+    upd.ok = !!r.ok
+    upd.error = r.error || ''
+    upd.date = r.date || ''
+    upd.bundle = r.bundle || { file: '', size: 0 }
+    upd.components = r.components || {}
+    upd.updatable = r.updatable || []
+  } catch (e) {
+    upd.checked = true
+    upd.ok = false
+    upd.error = (e && e.message) || ''
+    upd.components = {}
+    upd.updatable = []
+  } finally {
+    upd.loading = false
+  }
+}
+
+async function installAll() {
+  try {
+    await extInstallAll()
+    startExtPoll()
+    await loadExt()
+  } catch (e) {
+    toast(e.message, 'err')
+  }
+}
+
+async function updateAll() {
+  try {
+    await extUpdateAll()
+    startExtPoll()
+    await loadExt()
+  } catch (e) {
+    toast(e.message, 'err')
+  }
+}
 
 /* ---------- MetaTube 服务配置（安装/卸载走上面的通用按钮） ---------- */
 const mt = reactive({
@@ -310,6 +454,7 @@ function syncTask(ts) {
   } else if (task.running) {
     task.running = false
     loadExt()
+    checkUpdates(false)
     if (ts && ts.state === 'done') toast(t('aiCenter.extDone', { msg: ts.message || '' }), 'ok', 5000)
     else if (ts && ts.state === 'failed') toast(t('aiCenter.extFailed', { msg: ts.message || '' }), 'err', 6000)
   }
@@ -604,7 +749,7 @@ async function doMtStop() {
   }
 }
 
-onMounted(() => { loadExt(); loadSpeech() })
+onMounted(() => { loadExt(); loadSpeech(); checkUpdates(false) })
 onBeforeUnmount(() => { stopExtPoll() })
 
 /* ---------- 跨页面「去安装」高亮：state.extHighlight 指到谁就滚到谁 ---------- */
@@ -679,6 +824,14 @@ watch(() => state.extHighlight, (v) => {
 .aic-badge.ready { background: rgba(46, 160, 67, .18); color: #3fb950; }
 .aic-badge.missing { background: var(--c-surface-2); color: var(--c-text-3); }
 .aic-badge.installing { background: var(--c-primary-soft-strong); color: var(--c-primary-h); }
+.aic-badge.update { background: rgba(210, 153, 34, .2); color: #d29922; }
+.ext-upd-err { margin: 0 0 10px; color: #d29922; }
+.ext-upd-ok { margin: 0 0 10px; color: var(--c-text-3); }
+.ext-quick { border-color: var(--c-primary); }
+.ext-quick .hint { margin: 0 0 4px; }
+.ext-bulk .ext-progress { margin-top: 6px; }
+.ext-bulk .ext-log { margin-top: 8px; }
+.ext-group-hint { margin: -4px 0 8px; }
 /* 自检结果：✓/✗ 逐项列出，一眼定位缺什么 */
 .ext-test {
   border: 1px solid var(--c-line); border-radius: var(--r-sm);

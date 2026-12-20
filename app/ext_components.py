@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -66,15 +68,20 @@ def _asset_urls(name: str) -> List[str]:
 
 # 语音识别依赖的预打包 zip（pip install --target 产物，tools/build_asr_zip.py 打包）。
 ASR_LIBS_URLS = _asset_urls("asr-libs-cp311-win64.zip")
+ASR_LIBS_VERSION = "faster-whisper 1.2.1"
 
 # opencv 运行库的预打包 zip（tools/build_opencv_zip.py 打包）。打包版 exe 里没有
 # pip，「人脸定位」组件靠下载这个 zip 安装，机制与 asr-libs 相同。
 FACEDET_LIBS_URLS = _asset_urls("opencv-libs-cp311-win64.zip")
 
-# 整合离线包的**指针文件**（几百字节）：内容是当前整合包的文件名 / SHA256 / 大小。
-# 组件更新时只需向 ext-bundle Release 传新 zip 并替换这个 json，应用端无需改代码。
-# 未来做「应用内一键下载整合包」就用它。
+# 整合离线包的**指针文件**（几 KB）：内容是当前整合包的文件名 / SHA256 / 大小，
+# 以及各组件的最新版本与独立包（file/size/sha256）。
+# 组件更新时只需向 ext-bundle Release 传新包并替换这个 json，应用端无需改代码：
+#   - 新用户「一键装齐」按它下载整合包（校验 SHA256）后导入；
+#   - 老用户升级按 components 逐项比对，只下载有变化的组件独立包。
 BUNDLE_INFO_URLS = _asset_urls("bundle-latest.json")
+_REMOTE_TTL = 600
+_REMOTE_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
 
 # 模型走 ModelScope 镜像（国内直连 HuggingFace 常超时；与 tools/fetch_asr_model.py 同源）
 MODEL_REPOS = {
@@ -168,6 +175,195 @@ def _dir_size(path: str) -> int:
             except OSError:
                 pass
     return total
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_disk_space(path: str, need: int, what: str) -> None:
+    """安装前预检磁盘空间：写一半才失败会留下难查的半成品。"""
+    if need <= 0:
+        return
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return
+    if free < need:
+        raise RuntimeError("磁盘剩余空间不足：%s 需要约 %d MB，可用 %d MB" % (
+            what, need // 1048576, free // 1048576))
+
+
+def _pkg_version_from_file(d: str, rel: str, pattern: str) -> str:
+    """从已安装目录里的版本文件读版本号（不 import，避免当前进程缓存旧版本）。"""
+    try:
+        with open(os.path.join(d, rel), encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+    except OSError:
+        return ""
+    m = re.search(pattern, txt)
+    return m.group(1) if m else ""
+
+
+def _cv2_version_from_dir(d: str) -> str:
+    """opencv 版本号（cv2/version.py 里是 opencv_version = "x.y.z"）。"""
+    return _pkg_version_from_file(
+        d, os.path.join("cv2", "version.py"),
+        r'opencv_version\s*=\s*["\']([^"\']+)["\']')
+
+
+def _asr_libs_version(d: str) -> str:
+    """faster-whisper 版本号，口径与 ASR_LIBS_VERSION 一致。"""
+    v = _pkg_version_from_file(
+        d, os.path.join("faster_whisper", "version.py"),
+        r'__version__\s*=\s*["\']([^"\']+)["\']')
+    return ("faster-whisper %s" % v) if v else ASR_LIBS_VERSION
+
+
+# ------------------------------------------------------------------ 远端组件清单
+def fetch_remote_manifest(force: bool = False) -> Dict[str, Any]:
+    """读取 ext-bundle Release 的 bundle-latest.json（镜像优先，10 分钟缓存）。
+
+    返回统一结构：成功 ``{"ok": True, "file", "sha256", "size", "date",
+    "platform", "components": {...}}``；失败 ``{"ok": False, "error": ...}``。
+    网络不可达不抛异常——调用方按「没有远端信息」降级，不阻塞本地操作。
+    """
+    with _LOCK:
+        cached = _REMOTE_CACHE.get("data")
+        fresh = cached is not None and (time.time() - float(_REMOTE_CACHE.get("at") or 0)) < _REMOTE_TTL
+    if fresh and not force:
+        return dict(cached)
+
+    from .proxy import proxies_for
+
+    last = ""
+    data: Optional[Dict[str, Any]] = None
+    for url in BUNDLE_INFO_URLS:
+        try:
+            with requests.get(url, timeout=(5, 10), proxies=proxies_for(url)) as r:
+                r.raise_for_status()
+                obj = r.json()
+            if isinstance(obj, dict) and obj.get("file"):
+                data = obj
+                break
+            last = "清单格式异常"
+        except Exception as e:                           # noqa: BLE001 换下一个源
+            last = str(e)[:140]
+    if data is not None:
+        comps = data.get("components")
+        out: Dict[str, Any] = {
+            "ok": True,
+            "schema": int(data.get("schema") or 1),
+            "file": str(data.get("file") or ""),
+            "sha256": str(data.get("sha256") or "").lower(),
+            "size": int(data.get("size") or 0),
+            "date": str(data.get("date") or ""),
+            "platform": str(data.get("platform") or ""),
+            "components": comps if isinstance(comps, dict) else {},
+        }
+    else:
+        out = {"ok": False, "error": last or "所有下载源都不可达"}
+    with _LOCK:
+        _REMOTE_CACHE.update({"at": time.time(), "data": out})
+    return dict(out)
+
+
+def _remote_components(remote: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """把远端清单里的组件信息整理成「目标版本 + 独立下载包」的统一结构。"""
+    comps = remote.get("components") if isinstance(remote.get("components"), dict) else {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for cid in ("ffmpeg", "asr-libs", "facedet"):
+        meta = comps.get(cid)
+        if not isinstance(meta, dict):
+            continue
+        out[cid] = {
+            "version": str(meta.get("version") or ""),
+            "file": str(meta.get("file") or ""),
+            "sha256": str(meta.get("sha256") or "").lower(),
+            "size": int(meta.get("size") or 0),
+        }
+    # MetaTube 走自己的 Release，最新版本由应用内置的 metatube.VERSION 决定
+    # （应用升级 bump 版本后，即使清单还没重建也能识别出需要更新）。
+    try:
+        from . import metatube
+        mt = comps.get("metatube") if isinstance(comps.get("metatube"), dict) else {}
+        out["metatube"] = {
+            "version": str(metatube.VERSION or ""),
+            "file": "",
+            "sha256": "",
+            "size": int(mt.get("size") or 0),
+        }
+    except Exception:
+        pass
+    return out
+
+
+def _date_end_epoch(date: str) -> int:
+    """把 YYYY-MM-DD 转成当天结束时间戳；解析失败返回 0。"""
+    try:
+        d = datetime.datetime.strptime(date, "%Y-%m-%d")
+        nxt = d + datetime.timedelta(days=1)
+        return int(time.mktime(nxt.timetuple()))
+    except Exception:
+        return 0
+
+
+def updates(force: bool = False) -> Dict[str, Any]:
+    """检查各受管组件是否有新版本（只比对版本，不下载任何组件包）。
+
+    判定规则：组件已就绪、是扩展组件安装的（或 facedet 有安装登记）、已登记版本
+    与远端清单版本不同，且本地安装时间早于清单日期（晚于清单日期说明用户后来
+    自己装过更新版本，如 ffmpeg 走 gyan.dev 最新，不提示降级）。
+    """
+    remote = fetch_remote_manifest(force=force)
+    if not remote.get("ok"):
+        return {"ok": False, "error": remote.get("error") or "无法获取远端清单",
+                "date": "", "platform": "", "bundle": {}, "components": {}, "updatable": []}
+    st = status()
+    installed = {c["id"]: c for c in st.get("components") or []}
+    records = (_load_manifest().get("components") or {})
+    targets = _remote_components(remote)
+    date = str(remote.get("date") or "")
+    date_end = _date_end_epoch(date)
+    comps: Dict[str, Any] = {}
+    updatable: List[str] = []
+    for cid, t in targets.items():
+        cur = installed.get(cid) or {}
+        rec = records.get(cid) or {}
+        local_ver = str(rec.get("version") or "")
+        installed_at = int(rec.get("installed_at") or 0)
+        ready = cur.get("state") == "ready"
+        managed = (cur.get("source") == "ext") or (
+            cid == "facedet" and bool(local_ver) and not dest_cv2_missing(component_dir("facedet")))
+        outdated = False
+        if ready and managed and t["version"] and local_ver and local_ver != t["version"]:
+            if not date_end or installed_at < date_end:
+                outdated = True
+        if outdated:
+            updatable.append(cid)
+        comps[cid] = {
+            "version": t["version"],
+            "size": t["size"],
+            "file": t["file"],
+            "outdated": outdated,
+            "installed_version": local_ver,
+        }
+    return {
+        "ok": True,
+        "date": date,
+        "platform": str(remote.get("platform") or ""),
+        "bundle": {
+            "file": str(remote.get("file") or ""),
+            "size": int(remote.get("size") or 0),
+            "sha256": str(remote.get("sha256") or ""),
+        },
+        "components": comps,
+        "updatable": updatable,
+    }
 
 
 # ------------------------------------------------------------------ 检测
@@ -311,6 +507,8 @@ def _detect_model(size: str) -> Dict[str, Any]:
         "id": "asr-model-%s" % size, "group": "speech", "state": "ready" if ok else "missing",
         "version": "CTranslate2", "path": root, "source": "dir",
         "size": _dir_size(root) if ok else 0,
+        # 没有已验证在线源的档位只支持手动导入（前端隐藏「一键安装」，避免点了必失败）
+        "manual_only": size not in MODEL_REPOS,
     }
 
 
@@ -502,7 +700,7 @@ def _detect_facedet() -> Dict[str, Any]:
         except OSError:
             size = 0
     return {
-        "id": "facedet", "group": "scraper",
+        "id": "facedet", "group": "basic",
         "state": "ready" if st.get("ready") else "missing",
         "version": st.get("version") or "",
         "path": model_path if st.get("model") else "",
@@ -706,6 +904,64 @@ def _fetch_archive(urls: List[str], dest: str, what: str) -> str:
     raise RuntimeError("%s 所有下载源都失败了：%s" % (what, last[:200]))
 
 
+# ------------------------------------------------------------------ 清单独立包下载
+def _manifest_asset(cid: str) -> Dict[str, Any]:
+    """从远端清单取某组件的独立安装包信息；取不到返回 {}（调用方走旧下载源）。"""
+    remote = fetch_remote_manifest(force=False)
+    if not remote.get("ok"):
+        return {}
+    meta = (remote.get("components") or {}).get(cid)
+    if not isinstance(meta, dict):
+        return {}
+    return {
+        "version": str(meta.get("version") or ""),
+        "file": str(meta.get("file") or ""),
+        "sha256": str(meta.get("sha256") or "").lower(),
+        "size": int(meta.get("size") or 0),
+    }
+
+
+def _download_component_asset(cid: str, meta: Dict[str, Any]) -> str:
+    """下载清单里的单组件独立包（镜像优先），校验大小与 SHA256。返回落盘路径。"""
+    fname = str(meta.get("file") or "")
+    if not fname:
+        raise RuntimeError("清单里没有 %s 的独立安装包" % cid)
+    arch = os.path.join(ext_root(), "_tmp")
+    os.makedirs(arch, exist_ok=True)
+    size = int(meta.get("size") or 0)
+    sha = str(meta.get("sha256") or "").lower()
+    _check_disk_space(arch, max(size * 3, 128 * 1024 * 1024), fname)
+    dest = os.path.join(arch, fname)
+    _set(state="downloading", percent=0, message="准备下载…", downloaded=0, total=size)
+    last = ""
+    for i, url in enumerate(_asset_urls(fname)):
+        target = dest if i == 0 else "%s.%d" % (dest, i)
+        try:
+            _log("下载 " + url)
+            if i > 0:
+                # 换源时不沿用上一个源的半成品
+                for p in (target, target + ".part"):
+                    try: os.remove(p)
+                    except OSError: pass
+            _download(url, target)
+            if size and os.path.getsize(target) != size:
+                raise RuntimeError("文件大小不符（期望 %d，实际 %d）" % (size, os.path.getsize(target)))
+            if sha:
+                _set(state="verifying", percent=100, message="校验文件完整性…")
+                if _sha256_file(target).lower() != sha:
+                    raise RuntimeError("SHA256 校验失败（文件可能损坏或被篡改）")
+            return target
+        except _Cancelled:
+            raise
+        except Exception as e:                           # noqa: BLE001 换下一个源
+            last = str(e)[:160]
+            _log("源失败：%s" % last)
+            for p in (target, target + ".part"):
+                try: os.remove(p)
+                except OSError: pass
+    raise RuntimeError("%s 下载失败：%s" % (fname, last or "所有下载源都不可达"))
+
+
 # ------------------------------------------------------------------ 安装：ffmpeg
 def _ffmpeg_source_urls() -> List[str]:
     """GitHub 源套国内镜像前缀（优先），gyan.dev 直连兜底。"""
@@ -718,13 +974,9 @@ def _ffmpeg_source_urls() -> List[str]:
     return out
 
 
-def _install_ffmpeg(source: str) -> Dict[str, Any]:
-    _set(state="downloading", percent=0, message="准备下载…", downloaded=0, total=0)
+def _install_ffmpeg_archive(pkg: str) -> Dict[str, Any]:
+    """解压 ffmpeg 压缩包（官方包 / 清单独立包通用）并安装到组件目录。"""
     arch = os.path.join(ext_root(), "_tmp")
-    os.makedirs(arch, exist_ok=True)
-    pkg = _fetch_archive(_ffmpeg_source_urls(),
-                         os.path.join(arch, "ffmpeg.pkg"), "ffmpeg")
-
     _set(state="extracting", percent=0, message="解压中…", speed=0)
     tmp = os.path.join(arch, "ffmpeg-unpack")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -744,11 +996,11 @@ def _install_ffmpeg(source: str) -> Dict[str, Any]:
         for f in os.listdir(parent):
             shutil.move(os.path.join(parent, f), os.path.join(final_bin, f))
     else:
-        # 静态构建：二进制就在解压根目录，只搬需要的文件
+        # 静态构建 / 清单独立包：二进制就在解压根目录，只搬需要的文件
         for f in (exe, ffprobe):
             if f and os.path.isfile(f):
                 shutil.move(f, os.path.join(final_bin, os.path.basename(f)))
-    shutil.rmtree(arch, ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)
 
     ver = _ffmpeg_version(os.path.join(final_bin, name))
     if not ver:
@@ -756,6 +1008,30 @@ def _install_ffmpeg(source: str) -> Dict[str, Any]:
     size = _dir_size(final_bin)
     _record("ffmpeg", version=ver, size=size, source="download")
     return {"version": ver, "size": size}
+
+
+def _install_ffmpeg_from_asset(meta: Dict[str, Any]) -> Dict[str, Any]:
+    pkg = _download_component_asset("ffmpeg", meta)
+    try:
+        return _install_ffmpeg_archive(pkg)
+    finally:
+        for p in (pkg, pkg + ".part"):
+            try: os.remove(p)
+            except OSError: pass
+
+
+def _install_ffmpeg(source: str) -> Dict[str, Any]:
+    _set(state="downloading", percent=0, message="准备下载…", downloaded=0, total=0)
+    arch = os.path.join(ext_root(), "_tmp")
+    os.makedirs(arch, exist_ok=True)
+    pkg = _fetch_archive(_ffmpeg_source_urls(),
+                         os.path.join(arch, "ffmpeg.pkg"), "ffmpeg")
+    try:
+        return _install_ffmpeg_archive(pkg)
+    finally:
+        for p in (pkg, pkg + ".part"):
+            try: os.remove(p)
+            except OSError: pass
 
 
 # ------------------------------------------------------------------ 安装：asr-libs
@@ -799,22 +1075,36 @@ def _install_asr_libs(source: str) -> Dict[str, Any]:
         if rc != 0:
             raise RuntimeError("pip 安装失败（退出码 %d），详见日志；离线环境请用手动导入" % rc)
     else:
-        # 打包版没有 pip：下载预打包 zip
-        _set(state="downloading", percent=0, message="准备下载…", downloaded=0, total=0)
+        # 打包版没有 pip：优先下载清单里的独立包（校验 SHA256），否则走旧下载源
         cfg = load_config(refresh=True)
-        urls = [str((cfg.get("ext") or {}).get("asr_libs_url") or "").strip()]
-        urls += ASR_LIBS_URLS
-        arch = os.path.join(ext_root(), "_tmp", "asr-libs.zip")
-        pkg = _fetch_archive([u for u in urls if u], arch,
-                             "语音识别依赖（预打包 zip 未发布时可手动导入）")
-        _set(state="extracting", percent=0, message="解压中…", speed=0)
-        shutil.rmtree(dest, ignore_errors=True)
-        _extract(pkg, dest)
-        shutil.rmtree(os.path.join(ext_root(), "_tmp"), ignore_errors=True)
+        custom = str((cfg.get("ext") or {}).get("asr_libs_url") or "").strip()
+        meta = {} if custom else _manifest_asset("asr-libs")
+        pkg = ""
+        if meta.get("file"):
+            try:
+                pkg = _download_component_asset("asr-libs", meta)
+            except _Cancelled:
+                raise
+            except Exception as e:                       # noqa: BLE001 清单包失败换备用源
+                _log("清单独立包下载失败，改用备用源：%s" % str(e)[:120])
+        if not pkg:
+            _set(state="downloading", percent=0, message="准备下载…", downloaded=0, total=0)
+            urls = ([custom] if custom else []) + ASR_LIBS_URLS
+            arch = os.path.join(ext_root(), "_tmp", "asr-libs.zip")
+            pkg = _fetch_archive([u for u in urls if u], arch,
+                                 "语音识别依赖（预打包 zip 未发布时可手动导入）")
+        try:
+            _set(state="extracting", percent=0, message="解压中…", speed=0)
+            shutil.rmtree(dest, ignore_errors=True)
+            _extract(pkg, dest)
+        finally:
+            for p in (pkg, pkg + ".part"):
+                try: os.remove(p)
+                except OSError: pass
 
     if not _has_pkg(dest, "faster_whisper"):
         raise RuntimeError("安装完成但没找到 faster_whisper 包，目录内容异常")
-    ver = "faster-whisper 1.2.1"
+    ver = _asr_libs_version(dest)
     _record("asr-libs", version=ver, size=_dir_size(dest), source="pip" if pip else "zip")
     return {"version": ver, "size": _dir_size(dest)}
 
@@ -844,6 +1134,29 @@ def _install_model(size: str) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------ 任务入口
+_FACEDET_MODEL_NAME = "face_detection_yunet_2023mar.onnx"
+
+
+def _replace_facedet_libs(src: str, dest: str) -> None:
+    """用新的 opencv 运行库替换 dest 内容，但保留 YuNet 模型（可能由用户导入）。"""
+    os.makedirs(dest, exist_ok=True)
+    for name in os.listdir(dest):
+        if name == _FACEDET_MODEL_NAME:
+            continue
+        p = os.path.join(dest, name)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            try: os.remove(p)
+            except OSError: pass
+    for name in os.listdir(src):
+        s, t = os.path.join(src, name), os.path.join(dest, name)
+        if os.path.isdir(s):
+            shutil.copytree(s, t, dirs_exist_ok=True)
+        else:
+            shutil.copy2(s, t)
+
+
 def _install_facedet(source: str) -> Dict[str, Any]:
     """两步安装：① opencv 运行库（系统有就跳过；源码环境 pip --target；打包版
     单文件 exe 里没有 pip，下载预打包 zip——与语音识别依赖同一套发布机制）；
@@ -859,17 +1172,35 @@ def _install_facedet(source: str) -> Dict[str, Any]:
         _log("系统已装 opencv，跳过安装")
     except ImportError:
         if getattr(sys, "frozen", False):
-            _set(state="downloading", percent=0, message="准备下载…",
-                 downloaded=0, total=0)
             cfg = load_config(refresh=True)
-            urls = [str((cfg.get("ext") or {}).get("facedet_libs_url") or "").strip()]
-            urls += FACEDET_LIBS_URLS
-            arch = os.path.join(ext_root(), "_tmp", "opencv-libs.zip")
-            pkg = _fetch_archive([u for u in urls if u], arch,
-                                 "opencv 运行库（zip 未发布时可先手动导入）")
-            _set(state="extracting", percent=0, message="解压中…", speed=0)
-            _extract(pkg, dest)
-            shutil.rmtree(os.path.join(ext_root(), "_tmp"), ignore_errors=True)
+            custom = str((cfg.get("ext") or {}).get("facedet_libs_url") or "").strip()
+            meta = {} if custom else _manifest_asset("facedet")
+            pkg = ""
+            if meta.get("file"):
+                try:
+                    pkg = _download_component_asset("facedet", meta)
+                except _Cancelled:
+                    raise
+                except Exception as e:                   # noqa: BLE001 清单包失败换备用源
+                    _log("清单独立包下载失败，改用备用源：%s" % str(e)[:120])
+            if not pkg:
+                _set(state="downloading", percent=0, message="准备下载…",
+                     downloaded=0, total=0)
+                urls = ([custom] if custom else []) + FACEDET_LIBS_URLS
+                arch = os.path.join(ext_root(), "_tmp", "opencv-libs.zip")
+                pkg = _fetch_archive([u for u in urls if u], arch,
+                                     "opencv 运行库（zip 未发布时可先手动导入）")
+            work = os.path.join(ext_root(), "_tmp", "opencv-libs-x")
+            try:
+                _set(state="extracting", percent=0, message="解压中…", speed=0)
+                shutil.rmtree(work, ignore_errors=True)
+                _extract(pkg, work)
+                _replace_facedet_libs(work, dest)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+                for p in (pkg, pkg + ".part"):
+                    try: os.remove(p)
+                    except OSError: pass
             cv_src = "zip"
         else:
             pip = _pip_cmd()
@@ -941,8 +1272,9 @@ def _install_facedet(source: str) -> Dict[str, Any]:
         raise RuntimeError("安装完成但人脸检测不可用（import cv2 或模型校验失败），请用「自检」定位")
     st = faces.status()
     size = _dir_size(dest)
-    _record("facedet", version=st.get("version") or "", size=size, source=cv_src)
-    return {"version": st.get("version") or "opencv", "size": size}
+    ver = _cv2_version_from_dir(dest) or st.get("version") or ""
+    _record("facedet", version=ver, size=size, source=cv_src)
+    return {"version": ver or "opencv", "size": size}
 
 
 def _install_metatube(source: str) -> Dict[str, Any]:
@@ -993,10 +1325,15 @@ def _install_metatube(source: str) -> Dict[str, Any]:
     return {"version": ver}
 
 
-def install(cid: str, source: str = "auto", target: str = "") -> Dict[str, Any]:
-    if cid not in ("ffmpeg", "asr-libs", "asr-model-small", "asr-model-medium",
-                   "metatube", "facedet"):
-        raise ValueError("未知组件：%s" % cid)
+_COMPONENT_LABELS = {
+    "ffmpeg": "FFmpeg", "asr-libs": "语音识别依赖", "facedet": "人脸定位运行库",
+    "metatube": "MetaTube", "asr-model-small": "语音模型 small",
+    "asr-model-medium": "语音模型 medium", "bundle": "整合离线包", "update": "组件更新",
+}
+
+
+def _start_task(cid: str, fn: Any, *args: Any) -> Dict[str, Any]:
+    """占用唯一任务通道并提交后台任务（同一时间只允许一个组件任务）。"""
     with _LOCK:
         if _TASK.get("running"):
             raise ValueError("已有组件任务在进行中：%s" % _TASK.get("cid"))
@@ -1006,25 +1343,160 @@ def install(cid: str, source: str = "auto", target: str = "") -> Dict[str, Any]:
             "message": "准备中…", "downloaded": 0, "total": 0, "speed": 0,
             "cancel": False, "log": [], "started": int(time.time()),
         })
-    submit_task(_run_install, cid, str(source or "auto"))
+    submit_task(fn, *args)
     return {"ok": True}
+
+
+def install(cid: str, source: str = "auto", target: str = "") -> Dict[str, Any]:
+    if cid not in ("ffmpeg", "asr-libs", "asr-model-small", "asr-model-medium",
+                   "metatube", "facedet"):
+        raise ValueError("未知组件：%s" % cid)
+    return _start_task(cid, _run_install, cid, str(source or "auto"))
+
+
+def _do_install_one(cid: str, source: str) -> Dict[str, Any]:
+    """执行单个组件的安装（下载 / 解压 / 登记），供单组件安装与批量更新复用。"""
+    if cid == "ffmpeg":
+        meta = _manifest_asset("ffmpeg")
+        if meta.get("file"):
+            try:
+                return _install_ffmpeg_from_asset(meta)
+            except _Cancelled:
+                raise
+            except Exception as e:                       # noqa: BLE001 清单包失败换官方源
+                _log("清单独立包安装失败，改用官方源：%s" % str(e)[:120])
+        return _install_ffmpeg(source)
+    if cid == "asr-libs":
+        return _install_asr_libs(source)
+    if cid == "metatube":
+        return _install_metatube(source)
+    if cid == "facedet":
+        return _install_facedet(source)
+    return _install_model(cid.rsplit("-", 1)[-1])
 
 
 def _run_install(cid: str, source: str) -> None:
     try:
-        if cid == "ffmpeg":
-            info = _install_ffmpeg(source)
-        elif cid == "asr-libs":
-            info = _install_asr_libs(source)
-        elif cid == "metatube":
-            info = _install_metatube(source)
-        elif cid == "facedet":
-            info = _install_facedet(source)
-        else:
-            info = _install_model(cid.rsplit("-", 1)[-1])
+        info = _do_install_one(cid, source)
         _set(running=False, state="done", percent=100,
              message="安装完成：%s" % (info.get("version") or ""), ended=int(time.time()))
         _log("安装完成")
+    except _Cancelled:
+        _set(running=False, state="cancelled", message="已取消", ended=int(time.time()))
+    except Exception as e:                               # noqa: BLE001 任务层兜底
+        _set(running=False, state="failed", message=str(e)[:300], ended=int(time.time()))
+        _log("失败：" + str(e)[:160])
+
+
+# ------------------------------------------------------------------ 一键装齐 / 增量更新
+def install_all() -> Dict[str, Any]:
+    """新用户一键装齐：下载整合包（校验 SHA256）→ 按 manifest 导入全部组件。
+
+    已就绪且版本与包内一致的组件会跳过（不重复搬运），老用户也能用它整体升级。
+    """
+    return _start_task("bundle", _run_bundle_download_install)
+
+
+def _run_bundle_download_install() -> None:
+    try:
+        result = _do_download_bundle_install()
+        _set(running=False, state="done", percent=100,
+             message="安装完成：%s" % result["summary"], ended=int(time.time()))
+        _log("安装完成 " + result["summary"])
+    except _Cancelled:
+        _set(running=False, state="cancelled", message="已取消", ended=int(time.time()))
+    except Exception as e:                               # noqa: BLE001 任务层兜底
+        _set(running=False, state="failed", message=str(e)[:300], ended=int(time.time()))
+        _log("失败：" + str(e)[:160])
+
+
+def _do_download_bundle_install() -> Dict[str, Any]:
+    """按远端清单下载整合包 → 校验大小与 SHA256 → 导入（已最新的组件跳过）。"""
+    _set(state="prepare", percent=0, message="获取最新组件清单…", downloaded=0, total=0)
+    remote = fetch_remote_manifest(force=True)
+    if not remote.get("ok"):
+        raise RuntimeError("获取组件清单失败：%s" % (remote.get("error") or "网络不可用"))
+    fname = os.path.basename(str(remote.get("file") or ""))
+    if not fname:
+        raise RuntimeError("组件清单缺少整合包文件名")
+    size = int(remote.get("size") or 0)
+    sha = str(remote.get("sha256") or "").lower()
+    arch = os.path.join(ext_root(), "_tmp")
+    os.makedirs(arch, exist_ok=True)
+    _check_disk_space(arch, max(size * 3, 512 * 1024 * 1024), "整合包安装")
+    dest = os.path.join(arch, fname)
+    _set(state="downloading", percent=0, message="准备下载整合包…", downloaded=0, total=size)
+    got = ""
+    last = ""
+    for i, url in enumerate(_asset_urls(fname)):
+        target = dest if i == 0 else "%s.%d" % (dest, i)
+        try:
+            _log("下载 " + url)
+            if i > 0:
+                # 换源时不沿用上一个源的半成品
+                for p in (target, target + ".part"):
+                    try: os.remove(p)
+                    except OSError: pass
+            _download(url, target)
+            if size and os.path.getsize(target) != size:
+                raise RuntimeError("文件大小不符（期望 %d，实际 %d）" % (size, os.path.getsize(target)))
+            if sha:
+                _set(state="verifying", percent=100, message="校验文件完整性…")
+                if _sha256_file(target).lower() != sha:
+                    raise RuntimeError("SHA256 校验失败（文件可能损坏或被篡改）")
+            got = target
+            break
+        except _Cancelled:
+            raise
+        except Exception as e:                           # noqa: BLE001 换下一个源
+            last = str(e)[:200]
+            _log("源失败：%s" % last)
+            for p in (target, target + ".part"):
+                try: os.remove(p)
+                except OSError: pass
+    if not got:
+        raise RuntimeError("整合包下载失败：%s" % (last or "所有下载源都不可达"))
+    try:
+        return _do_import_bundle(got)
+    finally:
+        for p in (got, got + ".part"):
+            try: os.remove(p)
+            except OSError: pass
+
+
+def update_all() -> Dict[str, Any]:
+    """只更新有变化的组件：逐一下载各自的独立包（不重新下载整个整合包）。"""
+    up = updates(force=True)
+    if not up.get("ok"):
+        raise ValueError("获取组件清单失败：%s" % (up.get("error") or "网络不可用"))
+    ids = list(up.get("updatable") or [])
+    if not ids:
+        raise ValueError("所有组件均已是最新，无需更新")
+    return _start_task("update", _run_update_all, ids)
+
+
+def _run_update_all(ids: List[str]) -> None:
+    done: List[str] = []
+    failed: Dict[str, str] = {}
+    total = len(ids)
+    try:
+        for i, cid in enumerate(ids, 1):
+            _check_cancel()
+            label = _COMPONENT_LABELS.get(cid, cid)
+            _set(state="downloading", percent=0, downloaded=0, total=0,
+                 message="更新 %s（%d/%d）…" % (label, i, total))
+            try:
+                info = _do_install_one(cid, "auto")
+                done.append(cid)
+                _log("%s 更新完成 %s" % (label, info.get("version") or ""))
+            except _Cancelled:
+                raise
+            except Exception as e:                       # noqa: BLE001 单组件失败继续下一个
+                failed[cid] = str(e)[:160]
+                _log("%s 更新失败：%s" % (label, str(e)[:140]))
+        summary = "更新 %d 个组件%s" % (len(done), ("，失败 %d" % len(failed)) if failed else "")
+        _set(running=False, state="done", percent=100, message=summary, ended=int(time.time()))
+        _log("更新完成 " + summary)
     except _Cancelled:
         _set(running=False, state="cancelled", message="已取消", ended=int(time.time()))
     except Exception as e:                               # noqa: BLE001 任务层兜底
@@ -1039,21 +1511,22 @@ def import_bundle(src: str) -> Dict[str, Any]:
     """导入整合离线包（tools/build_ext_bundle.py 的产物）：一次导入全部组件。
 
     与单组件导入共用任务通道（cid='bundle'），前端进度条可见「导入 xx（2/4）…」。
+    已就绪且版本与包内一致的组件会跳过。
     """
     src = str(src or "").strip().strip('"')
     if not src or not os.path.exists(src):
         raise ValueError("路径不存在：%s" % src)
-    with _LOCK:
-        if _TASK.get("running"):
-            raise ValueError("已有组件任务在进行中：%s" % _TASK.get("cid"))
-        _TASK.clear()
-        _TASK.update({
-            "running": True, "cid": "bundle", "state": "prepare", "percent": 0,
-            "message": "准备中…", "downloaded": 0, "total": 0, "speed": 0,
-            "cancel": False, "log": [], "started": int(time.time()),
-        })
-    submit_task(_run_bundle_import, src)
-    return {"ok": True}
+    # 空间预检：解压到临时目录 + 安装副本 ≈ 2~3 倍包体（上传路径另有 3 倍预检）
+    try:
+        is_file = os.path.isfile(src)
+        size = os.path.getsize(src) if is_file else _dir_size(src)
+        _check_disk_space(ext_root(), max(size * (3 if is_file else 2), 256 * 1024 * 1024),
+                          "导入整合包")
+    except RuntimeError as e:
+        raise ValueError(str(e))
+    except OSError:
+        pass
+    return _start_task("bundle", _run_bundle_import, src)
 
 
 def _maybe_remove_uploaded_bundle(src: str) -> None:
@@ -1111,19 +1584,27 @@ def _do_import_bundle(src: str) -> Dict[str, Any]:
     if not comps:
         raise ValueError("manifest.json 里没有组件清单")
 
-    labels = {"ffmpeg": "FFmpeg", "asr-libs": "语音识别依赖", "facedet": "人脸定位运行库",
-              "metatube": "MetaTube", "asr-model-small": "语音模型 small"}
+    labels = _COMPONENT_LABELS
+    current = {c["id"]: c for c in status().get("components") or []}
+    records = (_load_manifest().get("components") or {})
     installed: Dict[str, Any] = {}
+    skipped: List[str] = []
     failed: Dict[str, str] = {}
     total = len(comps)
     for idx, (cid, meta) in enumerate(comps.items(), 1):
         _check_cancel()
-        sub = os.path.join(work, str(meta.get("dir") or cid))
         label = labels.get(cid, cid)
+        want_ver = str((meta or {}).get("version") or "")
+        have_ver = str((records.get(cid) or {}).get("version") or "")
+        cur_ready = (current.get(cid) or {}).get("state") == "ready"
+        if cur_ready and want_ver and have_ver == want_ver:
+            skipped.append(cid)
+            _log("%s 已是最新（%s），跳过" % (label, want_ver))
+            continue
+        sub = os.path.join(work, str((meta or {}).get("dir") or cid))
         _set(message="导入 %s（%d/%d）…" % (label, idx, total))
         try:
-            installed[cid] = _import_bundle_component(cid, sub)
-            _record(cid, source="bundle")
+            installed[cid] = _import_bundle_component(cid, sub, meta or {})
             _log("%s 导入完成" % label)
         except Exception as e:                           # noqa: BLE001 单组件失败不中断
             failed[cid] = str(e)[:160]
@@ -1136,12 +1617,20 @@ def _do_import_bundle(src: str) -> Dict[str, Any]:
     except Exception:
         pass
     shutil.rmtree(work, ignore_errors=True)
-    summary = "%d 个组件%s" % (len(installed), ("，失败 %d" % len(failed)) if failed else "")
-    return {"installed": installed, "failed": failed, "summary": summary}
+    parts = []
+    if installed:
+        parts.append("%d 个组件" % len(installed))
+    if skipped:
+        parts.append("跳过 %d 个已最新" % len(skipped))
+    if failed:
+        parts.append("失败 %d" % len(failed))
+    summary = "，".join(parts) or "无变化"
+    return {"installed": installed, "skipped": skipped, "failed": failed, "summary": summary}
 
 
-def _import_bundle_component(cid: str, sub: str) -> int:
+def _import_bundle_component(cid: str, sub: str, meta: Optional[Dict[str, Any]] = None) -> int:
     """把整合包里某组件的目录安装到位，返回搬动的文件数。"""
+    meta = meta or {}
     if not os.path.isdir(sub):
         raise ValueError("包内缺少目录 %s" % os.path.basename(sub))
     if cid == "ffmpeg":
@@ -1180,17 +1669,24 @@ def _import_bundle_component(cid: str, sub: str) -> int:
         shutil.copy2(exe, metatube.binary_path())
         if os.name != "nt":
             os.chmod(metatube.binary_path(), 0o755)
-        ver = metatube.probe_version(metatube.binary_path()) or "unknown"
+        ver = metatube.probe_version(metatube.binary_path()) or str(meta.get("version") or "unknown")
         _record("metatube", version=ver, size=_dir_size(d), source="bundle")
         return 1
-    if cid in ("asr-libs", "facedet"):
-        d = component_dir(cid)
+    if cid == "asr-libs":
+        if not _has_pkg(sub, "faster_whisper"):
+            raise ValueError("目录里没有 faster_whisper 包")
+        d = component_dir("asr-libs")
         shutil.rmtree(d, ignore_errors=True)
         shutil.copytree(sub, d)
-        if cid == "asr-libs" and not _has_pkg(d, "faster_whisper"):
-            raise ValueError("目录里没有 faster_whisper 包")
-        if cid == "facedet" and dest_cv2_missing(d):
+        _record("asr-libs", version=_asr_libs_version(d), size=_dir_size(d), source="bundle")
+        return sum(len(fs) for _r, _ds, fs in os.walk(d))
+    if cid == "facedet":
+        if dest_cv2_missing(sub):
             raise ValueError("目录里没有 cv2 包")
+        d = component_dir("facedet")
+        _replace_facedet_libs(sub, d)                    # 保留已导入的 YuNet 模型
+        ver = _cv2_version_from_dir(d) or str(meta.get("version") or "opencv-libs")
+        _record("facedet", version=ver, size=_dir_size(d), source="bundle")
         return sum(len(fs) for _r, _ds, fs in os.walk(d))
     if cid.startswith("asr-model-"):
         size = cid.rsplit("-", 1)[-1]
@@ -1285,8 +1781,9 @@ def import_component(cid: str, src: str) -> Dict[str, Any]:
         dest = component_dir("asr-libs")
         shutil.rmtree(dest, ignore_errors=True)
         shutil.copytree(root, dest)
-        _record("asr-libs", version="manual", size=_dir_size(dest), source="import")
-        return {"version": "manual"}
+        ver = _asr_libs_version(dest)
+        _record("asr-libs", version=ver, size=_dir_size(dest), source="import")
+        return {"version": ver}
     if cid.startswith("asr-model-"):
         size = cid.rsplit("-", 1)[-1]
         if os.path.isfile(src) and os.path.basename(src) == "model.bin":
@@ -1328,17 +1825,12 @@ def import_component(cid: str, src: str) -> Dict[str, Any]:
         cv2dir = _find_dir(work, "cv2")
         if cv2dir:
             root = os.path.dirname(cv2dir)
-            for f in os.listdir(root):
-                s = os.path.join(root, f)
-                t = os.path.join(dest, f)
-                if os.path.isdir(s):
-                    shutil.copytree(s, t, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(s, t)
+            _replace_facedet_libs(root, dest)            # 保留已导入的 YuNet 模型
             if dest not in sys.path:
                 sys.path.insert(0, dest)
-            _record("facedet", version="opencv-libs", size=_dir_size(dest), source="import")
-            return {"version": "opencv-libs"}
+            ver = _cv2_version_from_dir(dest) or "opencv-libs"
+            _record("facedet", version=ver, size=_dir_size(dest), source="import")
+            return {"version": ver}
 
         # ② 模型 onnx
         srcf = _find_file(work, name) if work != src else src
@@ -1348,8 +1840,9 @@ def import_component(cid: str, src: str) -> Dict[str, Any]:
                 and os.path.getsize(srcf) >= 100_000):
             raise ValueError("没有找到 opencv 运行库（cv2/），也不是有效的 %s" % name)
         shutil.copy2(srcf, os.path.join(dest, name))
-        _record("facedet", version="yunet-2023mar", size=_dir_size(dest), source="import")
-        return {"version": "yunet-2023mar"}
+        ver = _cv2_version_from_dir(dest) or "yunet-2023mar"
+        _record("facedet", version=ver, size=_dir_size(dest), source="import")
+        return {"version": ver}
     raise ValueError("未知组件：%s" % cid)
 
 
