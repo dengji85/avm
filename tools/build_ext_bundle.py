@@ -7,7 +7,7 @@
 产物（写入 --out，默认 dist/）：
     AVM-ext-bundle-<platform>-<date>.zip
     bundle-latest.json             ← 指针 + 组件清单（各组件版本与独立包 file/size/sha256）
-    ffmpeg-<platform>.zip          ← FFmpeg 独立包（增量更新只下它）
+    （FFmpeg 不再单独上传：更新走官方在线源，整合包内仍带 ffmpeg/ffprobe）
     asr-libs-cp311-win64.zip       ← 语音识别依赖独立包（复用 / 新打）
     opencv-libs-cp311-win64.zip    ← 人脸定位运行库独立包（复用 / 新打）
 
@@ -305,7 +305,8 @@ def main():
         "date": manifest["created"],
         "platform": manifest["platform"],
         "components": {
-            "ffmpeg": dict(file_meta(ff_zip), version=ff_ver),
+            # FFmpeg 更新走官方在线源，不额外维护独立包；file 留空让应用回退到 FFMPEG_SOURCES
+            "ffmpeg": {"version": ff_ver, "file": "", "size": 0, "sha256": ""},
             "asr-libs": dict(file_meta(asr_zip), version=ASR_LIBS_VERSION),
             "facedet": dict(file_meta(oc_zip), version=oc_ver),
             "metatube": {"version": metatube.VERSION, "file": "", "size": 0, "sha256": ""},
@@ -319,8 +320,8 @@ def main():
     print("\n发布（一次上传，长期有效——放 ext-bundle 固定 tag，与应用发版解耦）：")
     print("  1. %s" % dest.name)
     print("  2. bundle-latest.json   ← 指针 + 组件清单；以后组件更新只替换 zip 和它，应用不用动")
-    print("  3. %s（FFmpeg 独立包，增量更新用）" % ff_zip.name)
-    print("  4. %s / %s（若本次新生成也需上传）" % (asr_zip.name, oc_zip.name))
+    print("  3. %s / %s（若本次新生成也需上传）" % (asr_zip.name, oc_zip.name))
+    print("  FFmpeg 不上传独立包；更新时应用自动走官方在线源")
     print("  首次创建：Releases → New release → tag 填 ext-bundle")
     shutil.rmtree(WORK, ignore_errors=True)
     shutil.rmtree(arch, ignore_errors=True)
