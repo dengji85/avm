@@ -151,16 +151,26 @@ def _down_prefixes() -> List[str]:
     return down
 
 
-def _delete_disk_file(path: str, cfg: Dict[str, Any]) -> str:
+def _delete_disk_file(path: str, cfg: Dict[str, Any], conn=None, file_row: Optional[dict] = None,
+                      note: str = "dedupe") -> str:
     """删除单个磁盘文件。成功返回空串，失败返回中文原因。
 
-    默认走系统回收站（``library.delete_to_recycle_bin``，默认 true）。回收站
-    不可用时**不退回 os.remove**：清理劣质片可以重试，删错了不可恢复。
+    ``library.delete_to_recycle_bin`` 为真（默认）时移入**应用内回收站**
+    （同盘 ``.avm_trash``，可在「最近删除」一键还原，见 ``app/trash.py``）；
+    回收站移动失败时**不退回 os.remove**：清理劣质片可以重试，删错了不可恢复。
     """
     if not path:
         return "路径为空"
     if not os.path.exists(path):
         return ""  # 磁盘上本来就没有，记录可以直接清
+    if conn is not None:
+        from . import trash as trash_mod
+        row = file_row or {}
+        ok, reason = trash_mod.delete_file(
+            conn, path, file_id=int(row.get("id") or 0),
+            movie_id=int(row.get("movie_id") or 0), size=int(row.get("size") or 0),
+            mode=note, cfg=cfg)
+        return "" if ok else (reason or "删除失败")
     if bool((cfg.get("library") or {}).get("delete_to_recycle_bin", True)):
         try:
             from send2trash import send2trash
@@ -267,7 +277,7 @@ def resolve_group(conn, kind: str, keep_file_id: int, delete_files: bool = False
                 failed.append({"id": o["id"], "path": path,
                                "reason": "存储位置当前不可用，已保留记录"})
                 continue
-            reason = _delete_disk_file(path, cfg)
+            reason = _delete_disk_file(path, cfg, conn=conn, file_row=o, note="dedupe")
             if reason:
                 failed.append({"id": o["id"], "path": path, "reason": reason})
                 continue
@@ -310,7 +320,7 @@ def resolve_files(conn, file_ids: List[int], delete_files: bool = False) -> Dict
                 failed.append({"id": fid, "path": path,
                                "reason": "存储位置当前不可用，已保留记录"})
                 continue
-            reason = _delete_disk_file(path, cfg)
+            reason = _delete_disk_file(path, cfg, conn=conn, file_row=row, note="quality")
             if reason:
                 failed.append({"id": fid, "path": path, "reason": reason})
                 continue

@@ -11,7 +11,7 @@
  * 复用经典界面的 MovieRail（横向行）与 MovieCard（卡片），沿用 --c-* 设计变量。
  */
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { state, NAV_TABS, openMoviePlayer, openPlayQueue, clearPlayQueue, goSearch } from '../state.js'
+import { state, NAV_TABS, openMoviePlayer, openPlayQueue, clearPlayQueue, goSearch, toggleDiscreet } from '../state.js'
 import { t } from '../i18n/index.js'
 import { toast, fmtMin, fmtSize, qualityTag, coverFallback } from '../utils.js'
 import {
@@ -544,6 +544,11 @@ function onScroll() {
   scrolled.value = y > (el.clientHeight * 0.55)
   heroPull.value = Math.min(1, y / (el.clientHeight * 0.72))
 }
+function onDiscreet() {
+  const on = toggleDiscreet()
+  toast(t(on ? 'nav.discreetOnToast' : 'nav.discreetOffToast'), 'ok', 1800)
+}
+
 function scrollToTop() {
   const el = rootEl.value
   if (el) el.scrollTo({ top: 0, behavior: 'smooth' })
@@ -631,6 +636,10 @@ watch(checklistHidden, refreshLibTotal)
           <input v-model="keyword" :placeholder="$t('discover.searchPlaceholder')"
                  @keyup.enter="goSearch(keyword)" />
         </label>
+        <button class="disc-top__icon" :class="{ on: state.discreet }" :title="state.discreet ? $t('nav.discreetOff') : $t('nav.discreetOn')" :aria-pressed="state.discreet" @click="onDiscreet">
+          <svg v-if="state.discreet" class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 6.2A10.4 10.4 0 0 1 12 6c6.4 0 10 6 10 6a17.7 17.7 0 0 1-3.2 3.9M6.3 6.6C3.6 8.4 2 12 2 12s3.6 6 10 6c1.6 0 3-.3 4.3-.9"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
+          <svg v-else class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
         <button class="disc-top__icon" :title="$t('nav.settings')" @click="state.view = 'settings'"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
       </div>
     </header>
@@ -984,6 +993,7 @@ html [data-theme] .disc .disc-top__search input,
   transition: background var(--t-fast, .12s), border-color var(--t-fast, .12s);
 }
 .disc-top__icon:hover { background: rgba(10, 12, 18, .78); border-color: rgba(255, 255, 255, .34); }
+.disc-top__icon.on { color: var(--c-primary); border-color: var(--c-primary); }
 
 /* ---------- 空库起步清单：顶栏之下占满一屏，自身可滚动 ---------- */
 .disc-start {

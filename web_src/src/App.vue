@@ -1,6 +1,6 @@
 <script setup>
 import { onMounted, onBeforeUnmount, watch, ref, computed } from 'vue'
-import { state, applyTheme } from './state.js'
+import { state, applyTheme, applyDiscreet, toggleDiscreet } from './state.js'
 import { getFacets, getConfig, getServerInfo, getSession, onNoToken, serverOffline, privacyState, checkUpdate } from './api.js'
 import { toast, setSiteTitle } from './utils.js'
 import { t } from './i18n/index.js'
@@ -211,6 +211,7 @@ async function checkSession() {
 
 onMounted(async () => {
   applyTheme()
+  applyDiscreet()
   onNoToken(() => tokenGate.value && tokenGate.value.open())
   await Promise.all([loadFacets(), loadConfig(), loadServerCaps()])
   checkSession()
@@ -219,13 +220,24 @@ onMounted(async () => {
   tasks.start()
   window.addEventListener('avm-refresh', onGlobalRefresh)
   window.addEventListener('avm-privacy-changed', onPrivacyChanged)
+  window.addEventListener('keydown', onGlobalKeydown)
 })
 
 onBeforeUnmount(() => {
   tasks.stop()
   window.removeEventListener('avm-refresh', onGlobalRefresh)
   window.removeEventListener('avm-privacy-changed', onPrivacyChanged)
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
+
+/* 全局快捷键：Ctrl+Shift+B 切换防窥模式（输入框内也生效，便于随手遮挡） */
+function onGlobalKeydown(e) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'b') {
+    e.preventDefault()
+    const on = toggleDiscreet()
+    toast(t(on ? 'nav.discreetOnToast' : 'nav.discreetOffToast'), 'ok', 1800)
+  }
+}
 
 /* 让子视图能触发分面刷新 */
 function onFilterChange() { /* 由各视图自行响应 state 变化 */ }

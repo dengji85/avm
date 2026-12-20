@@ -832,6 +832,27 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # 清空后按新规则重探。幂等——新结果不会再写 meta。
     conn.execute("UPDATE subscription_findings SET probe_site = '', probe_status = '', "
                  "probe_kind = '', probe_at = '' WHERE probe_kind = 'meta'")
+    # 最近删除（应用内回收站）：去重 / 劣质片清理删掉的文件可一键还原（app/trash.py）。
+    # mode: app = 移入同盘 .avm_trash 可应用内恢复；system = 移入系统回收站；permanent = 永久删除。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS deleted_files ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "movie_id INTEGER DEFAULT 0, file_id INTEGER DEFAULT 0, "
+        "code TEXT DEFAULT '', title TEXT DEFAULT '', "
+        "path TEXT NOT NULL DEFAULT '', trash_path TEXT NOT NULL DEFAULT '', "
+        "size INTEGER DEFAULT 0, mode TEXT NOT NULL DEFAULT 'app', note TEXT DEFAULT '', "
+        "file_json TEXT DEFAULT '', "
+        "deleted_at TEXT DEFAULT (datetime('now','localtime')), "
+        "restored_at TEXT DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_deleted_at ON deleted_files(deleted_at DESC)")
+    # 整理记录（Web 整理页）：一次整理一行，可撤销（把 move 移回去并改回库中路径）。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS organize_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "mode TEXT DEFAULT 'move', root TEXT DEFAULT '', template TEXT DEFAULT '', "
+        "items_json TEXT DEFAULT '', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "undone_at TEXT DEFAULT '')")
     conn.commit()
 
 

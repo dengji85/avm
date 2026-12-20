@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath
 
 from .config import load_config
 from .db import connect, init_db, query_all
-from . import scanner, store, dedupe
+from . import scanner, store, dedupe, organize
 
 
 _ILLEGAL = '\\/:*?"<>|'
@@ -115,179 +115,74 @@ def cmd_export(args) -> int:
     return 0
 
 
-def _build_dst(template: str, m: dict, f: dict, root: str) -> Path:
-    code = m.get("code") or "unknown"
-    title = _safe(m.get("title") or code)
-    studio = _safe(m.get("studio") or "Unknown")
-    actresses = [str(a) for a in (m.get("actresses") or []) if str(a).strip()]
-    actress = _safe(actresses[0]) if actresses else "Unknown"
-    all_actresses = _safe(" / ".join(actresses)) if actresses else "Unknown"
-    prefix = code.split("-")[0] if "-" in code else code
-    ext = Path(f["path"]).suffix
-    part = f.get("part") or 1
-    suffix = f"-{part}" if part and part > 1 else ""
-    dst_dir = template.format(studio=studio, code=code, title=title, prefix=prefix,
-                              actress=actress, actresses=all_actresses)
-    dst_name = f"{code}{suffix}{ext}"
-    return Path(root) / dst_dir / dst_name
-
-
-#: 整理时可一并复制的字幕（按语言筛选用）
-_SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".txt"}
-_ZH_SUB_HINTS = ("中字", "中文", "简体", "繁体", "chs", "cht", "zh", "cn", "chinese", "gb", "big5")
-
-
-def _is_zh_sub(name: str) -> bool:
-    low = str(name or "").lower()
-    return any(token in low for token in _ZH_SUB_HINTS)
-
-
-def _sidecar_subtitles(video: Path, scope: str) -> list:
-    """找出与视频同名的外挂字幕；scope = none / zh / all。"""
-    if scope == "none":
-        return []
-    out = []
-    stem = video.stem.lower()
-    try:
-        entries = list(video.parent.iterdir())
-    except OSError:
-        return out
-    for p in entries:
-        try:
-            if not p.is_file() or p.suffix.lower() not in _SUB_EXTS:
-                continue
-        except OSError:
-            continue
-        if not p.stem.lower().startswith(stem):
-            continue
-        zh = _is_zh_sub(p.name)
-        if scope == "zh" and not zh:
-            continue
-        out.append({"path": str(p), "name": p.name, "zh": zh})
-    return sorted(out, key=lambda x: x["name"])
-
-
-def _copy_subtitle(src: Path, dst_video: Path, zh: bool) -> Path:
-    """把字幕复制到整理后的视频旁，命名成 <视频名>.zh.srt 之类，播放器可自动加载。"""
-    tag = ".zh" if zh else ""
-    target = dst_video.with_name(dst_video.stem + tag + src.suffix)
-    n = 2
-    while target.exists():
-        target = dst_video.with_name(f"{dst_video.stem}{tag}-{n}{src.suffix}")
-        n += 1
-    shutil.copy2(src, target)
-    return target
-
-
-_ORGANIZE_MODES = ("move", "copy", "hardlink", "symlink")
-_ORGANIZE_VERBS = {"move": "移动", "copy": "复制", "hardlink": "硬链接", "symlink": "软链接"}
-
-
-def _place_file(mode: str, src: Path, dst: Path) -> str:
-    """按整理模式放置单个文件，返回实际生效的模式。
-
-    链接模式建链失败（hardlink 跨盘、Windows 未开开发者模式 / 非管理员）时
-    自动降级为复制，保证批量任务不因个别文件中断。
-    """
-    if mode == "move":
-        src.replace(dst)
-        return "move"
-    if mode == "copy":
-        shutil.copy2(src, dst)
-        return "copy"
-    try:
-        if mode == "hardlink":
-            os.link(src, dst)
-        else:
-            os.symlink(src, dst)
-        return mode
-    except OSError as e:
-        # EXDEV=跨盘硬链；EPERM/EACCES/winerror 1314=Windows 建链权限不足
-        if getattr(e, "errno", None) in (errno.EXDEV, errno.EPERM, errno.EACCES) \
-                or getattr(e, "winerror", None) == 1314:
-            shutil.copy2(src, dst)
-            return "copy"
-        raise
-
-
 def cmd_organize(args) -> int:
+    from . import organize as org
+
     init_db()
     mode = args.mode
     conn = connect()
     try:
-        movies = query_all(conn, "SELECT * FROM movies WHERE has_code = 1")
-        plan = []
-        for m in movies:
-            m["actresses"] = [r["name"] for r in query_all(
-                conn,
-                "SELECT a.name FROM movie_actress ma JOIN actresses a ON a.id = ma.actress_id "
-                "WHERE ma.movie_id = ? ORDER BY a.id", (m["id"],))]
-            files = query_all(conn, "SELECT * FROM movie_files WHERE movie_id = ? AND missing = 0 "
-                                    "AND COALESCE(kind,'local') <> 'online'", (m["id"],))
-            for f in files:
-                dst = _build_dst(args.template, m, f, args.root)
-                if dst.exists():
-                    continue
-                if PurePosixPath(str(dst)) != PurePosixPath(f["path"]):
-                    plan.append({"file_id": f["id"], "movie_id": m["id"],
-                                 "src": f["path"], "dst": str(dst),
-                                 "subs": _sidecar_subtitles(Path(f["path"]), args.subtitle)})
-    finally:
-        conn.close()
-    sub_total = sum(len(item.get("subs") or []) for item in plan)
-    verb = _ORGANIZE_VERBS[mode]
-    print(f"整理方案：{len(plan)} 个文件将{verb}到 {args.root}/{args.template}")
-    if args.subtitle != "none":
-        print(f"字幕候选：{sub_total} 个（--subtitle {args.subtitle}；整理时复制到视频旁）")
-    for item in plan[:50]:
-        print(f"  {item['src']}\n    -> {item['dst']}")
-        for sub in item.get("subs") or []:
-            print(f"    + 字幕：{sub['name']}")
-    if len(plan) > 50:
-        print(f"  ... 其余 {len(plan) - 50} 项省略")
-    db_note = "并更新库" if mode == "move" else "，库中路径仍指向原文件"
-    if not args.apply:
-        print(f"\n(这是 dry-run 预览，未做任何改动。加 --apply 才真正{verb}文件{db_note})")
+        try:
+            plan = org.build_plan(conn, args.root, args.template, args.subtitle)
+        except ValueError as exc:
+            print(f"整理方案无效：{exc}", file=sys.stderr)
+            return 2
+        sub_total = sum(len(item.get("subs") or []) for item in plan)
+        verb = org.ORGANIZE_VERBS[mode]
+        print(f"整理方案：{len(plan)} 个文件将{verb}到 {args.root}/{args.template}")
+        if args.subtitle != "none":
+            print(f"字幕候选：{sub_total} 个（--subtitle {args.subtitle}；整理时复制到视频旁）")
+        for item in plan[:50]:
+            print(f"  {item['src']}\n    -> {item['dst']}")
+            for sub in item.get("subs") or []:
+                print(f"    + 字幕：{sub['name']}")
+        if len(plan) > 50:
+            print(f"  ... 其余 {len(plan) - 50} 项省略")
+        db_note = "并更新库" if mode == "move" else "，库中路径仍指向原文件"
+        if not args.apply:
+            print(f"\n(这是 dry-run 预览，未做任何改动。加 --apply 才真正{verb}文件{db_note})")
+            return 0
+        res = org.apply_plan(conn, plan, mode)
+        print(f"\n已{verb} {res['done']} 个文件。")
+        for f in res["failed"][:20]:
+            print(f"{verb}失败 {f['src']}: {f['error']}", file=sys.stderr)
+        if mode == "move":
+            print("库中路径已同步更新。")
+        else:
+            print("仅 move 模式会改库；库中路径仍指向原文件。")
+        if res["fallback"]:
+            print(f"其中 {res['fallback']} 个无法建链（跨盘硬链 / Windows 权限不足），已降级为复制。"
+                  "软链接需开启 Windows 开发者模式或以管理员运行。")
         return 0
-    conn = connect()
-    done = 0
-    fallback = 0
-    try:
-        for item in plan:
-            src, dst = Path(item["src"]), Path(item["dst"])
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                actual = _place_file(mode, src, dst)
-                if actual == "copy" and mode != "copy":
-                    fallback += 1
-                for sub in item.get("subs") or []:
-                    try:
-                        _copy_subtitle(Path(sub["path"]), dst, bool(sub.get("zh")))
-                    except Exception as e:
-                        print(f"字幕复制失败 {sub['path']}: {e}", file=sys.stderr)
-                if mode == "move":
-                    conn.execute("UPDATE movie_files SET path = ? WHERE id = ?", (str(dst), item["file_id"]))
-                    conn.execute("UPDATE movies SET folder = ? WHERE id = ?", (str(dst.parent), item["movie_id"]))
-                done += 1
-            except Exception as e:
-                print(f"{verb}失败 {src}: {e}", file=sys.stderr)
-        conn.commit()
     finally:
         conn.close()
-    print(f"\n已{verb} {done} 个文件。")
-    if mode == "move":
-        print("库中路径已同步更新。")
-    else:
-        print("仅 move 模式会改库；库中路径仍指向原文件。")
-    if fallback:
-        print(f"其中 {fallback} 个无法建链（跨盘硬链 / Windows 权限不足），已降级为复制。"
-              "软链接需开启 Windows 开发者模式或以管理员运行。")
-    return 0
+
+
+
+def _existing_instance(url: str) -> bool:
+    """该地址上是否已经跑着一个片匣（/api/health 免令牌，只回 ok + version）。"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/health", timeout=0.8) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return bool(data.get("ok")) and "version" in data
+    except Exception:
+        return False
 
 
 def cmd_serve(args) -> int:
-    from .main import app
     from .config import update_config, ensure_access_token, load_config, DATA_DIR
+    # 展示用地址：0.0.0.0 在浏览器里打不开，统一显示回环地址
+    shown_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
+    url = f"http://{shown_host}:{args.port}/"
+    # 单实例：同一地址已有片匣在跑时直接打开浏览器并退出。
+    # 打包版无控制台，重复双击若报「端口占用」用户只会觉得「没反应」。
+    if not args.reload and _existing_instance(url):
+        print(f"片匣已在运行： {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return 0
+    from .main import app
     import uvicorn
     app.state.bind_host = args.host
     # 将本次实际监听地址写回配置，供设置页/接口准确展示
@@ -297,11 +192,11 @@ def cmd_serve(args) -> int:
         protect = bool(load_config().get("server", {}).get("token_required", True))
     except Exception:
         protect = True
-    # 展示用地址：0.0.0.0 在浏览器里打不开，统一显示回环地址
-    shown_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-    url = f"http://{shown_host}:{args.port}/"
     print(f"片匣已启动： {url}")
-    print("浏览器已自动打开；如需手动访问，复制上面的地址到浏览器。")
+    if args.no_browser:
+        print("如需访问，请复制上面的地址到浏览器。")
+    else:
+        print("浏览器已自动打开；如需手动访问，复制上面的地址到浏览器。")
     # 本机也不再免令牌：完整令牌写在文件里（0600），日志只打印掩码
     try:
         print(f"数据目录： {DATA_DIR}")
@@ -312,7 +207,10 @@ def cmd_serve(args) -> int:
             print("⚠ 访问保护已关闭：任何能连上的设备都可直接访问")
     except Exception:
         pass
-    print("按 Ctrl+C 退出服务。")
+    if getattr(sys, "frozen", False):
+        print("退出方式：托盘图标右键 → 退出，或网页 设置 → 后台与启动 → 退出服务。")
+    else:
+        print("按 Ctrl+C 退出服务。")
     if not args.no_browser:
         def _open() -> None:
             """用一次性短链打开浏览器：本机也要令牌，但体验保持无感。
@@ -341,6 +239,8 @@ def cmd_serve(args) -> int:
     # 注意：uvicorn 的自动重载只在传入「导入字符串」时生效，传 app 对象会静默退化为
     # 不重载（只在 stderr 留一条 WARNING）。所以 --reload 走 "app.main:app"，
     # reloader 会在子进程里重新导入模块，模块级初始化照样执行。
+    # log_config=None：不让 uvicorn 用默认 dictConfig 覆盖 app/logs.py 配好的分类日志
+    # （uvicorn.error 进 app + error，uvicorn.access 关闭，访问日志由中间件折叠记录）。
     if args.reload:
         # 只监听代码目录。默认监听整个工作目录时，data/ 下的 library.db、访问令牌、
         # 日志、封面任一变化都会触发整进程重启 —— 一边用一边刮削/改设置就会不断重启，
@@ -350,9 +250,10 @@ def cmd_serve(args) -> int:
         _dirs = [d for d in (_root / "app", _root / "web_src" / "src") if d.is_dir()]
         uvicorn.run("app.main:app", host=args.host, port=args.port, reload=True,
                     reload_dirs=[str(d) for d in _dirs] or None,
-                    log_level="info", proxy_headers=True, forwarded_allow_ips=_trusted)
+                    log_level="info", log_config=None, proxy_headers=True,
+                    forwarded_allow_ips=_trusted)
     else:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info",
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info", log_config=None,
                     proxy_headers=True, forwarded_allow_ips=_trusted)
     return 0
 
@@ -453,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--subtitle", choices=("none", "zh", "all"), default="none",
                     help="同时复制外挂字幕：none=不复制（默认）/ zh=只复制中文字幕 / all=全部；"
                          "dry-run 会先列出候选")
-    po.add_argument("--mode", choices=_ORGANIZE_MODES, default="move",
+    po.add_argument("--mode", choices=organize.ORGANIZE_MODES, default="move",
                     help="放置方式：move=移动并更新库（默认）/ copy=复制 / hardlink=硬链接（同卷零拷贝）"
                          "/ symlink=软链接；建链失败（跨盘 / Windows 权限）自动降级为复制")
     po.add_argument("--apply", action="store_true", help="真正执行（默认仅预览）")

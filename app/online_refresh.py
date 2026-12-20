@@ -52,9 +52,9 @@ def available() -> bool:
 
 
 def _proxy() -> Optional[Dict[str, str]]:
-    """出站代理：与播放 / 验证共用 ``stream.upstream_proxy`` > ``network.proxy``。"""
+    """出站代理：与播放 / 验证共用全局 ``network.proxy``。"""
     from .proxy import global_proxy
-    url = str(_stream_cfg().get("upstream_proxy") or "").strip() or global_proxy()
+    url = global_proxy()
     return {"server": url} if url else None
 
 

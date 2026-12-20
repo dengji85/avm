@@ -149,15 +149,11 @@ const troubleItems = computed(() => [
 /** 保存基础配置。每次点「保存并开始扫描」都重存一次，
  *  这样 0 结果后「返回修改目录」改过的路径不会被旧值覆盖。 */
 async function saveConfig() {
-  await putConfig({
-    library: { paths: paths.slice() },
-    // 只记录"这台服务会被谁访问"，用于后续提示（不直接改认证策略）
-    server: { exposure: exposure.value },
-  })
+  await putConfig({ library: { paths: paths.slice() } })
   await setupDone()
   state.config = state.config || {}
   state.config.library = Object.assign({}, state.config.library, { paths: paths.slice() })
-  state.config.server = Object.assign({}, state.config.server, { setup_done: true, exposure: exposure.value })
+  state.config.server = Object.assign({}, state.config.server, { setup_done: true })
   setIntent(intent.value)
 }
 
@@ -232,7 +228,7 @@ async function skip() {
   // 已经选过目录就顺手保存，别让用户白选一遍
   if (paths.length) {
     try {
-      await putConfig({ library: { paths: paths.slice() }, server: { exposure: exposure.value } })
+      await putConfig({ library: { paths: paths.slice() } })
       state.config.library = Object.assign({}, state.config.library, { paths: paths.slice() })
     } catch (e) { toast(e.message, 'err') }
   }

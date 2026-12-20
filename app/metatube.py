@@ -157,12 +157,11 @@ def _request(cfg: Dict[str, Any], path: str, params: Optional[Dict[str, Any]] = 
     import requests
     from .config import outbound_verify_tls
 
-    scfg = cfg.get("_scraper") or load_config().get("scraper") or {}
-    proxy = str(scfg.get("proxy") or "").strip()
     url = _base_url(cfg) + path
     from .proxy import proxies_for
-    # 本机 / 内网地址由统一解析强制直连：给本地 MetaTube 套代理只会绕坏
-    proxies = proxies_for(url, override=proxy)
+    # 本机 / 内网地址由统一解析强制直连：给本地 MetaTube 套代理只会绕坏；
+    # 出站代理统一走 network.proxy（不再有分系统覆盖）
+    proxies = proxies_for(url)
     try:
         resp = requests.get(
             url, params=params, headers=_headers(str(cfg.get("token") or "")),
@@ -384,9 +383,9 @@ def start() -> Dict[str, Any]:
     if token:
         cmd += ["--token", token]
     env = dict(os.environ)
-    # 源站在墙外时，复用主程序的代理设置（Go 的 http 栈自动识别这两个变量）
-    scfg = load_config().get("scraper") or {}
-    proxy = str(scfg.get("proxy") or "").strip()
+    # 源站在墙外时，复用全局代理设置（Go 的 http 栈自动识别这两个变量）
+    from .proxy import global_proxy
+    proxy = global_proxy()
     if proxy:
         env["HTTP_PROXY"] = proxy
         env["HTTPS_PROXY"] = proxy

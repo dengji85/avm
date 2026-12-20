@@ -241,15 +241,14 @@ def source_referer(movie_id: int = 0, source_id: int = 0) -> str:
 
 
 def upstream_proxies(url: str = "") -> Optional[Dict[str, str]]:
-    """上游请求代理：``stream.upstream_proxy`` 覆盖 > 全局 ``network.proxy``。
+    """上游请求代理：统一走全局 ``network.proxy``。
 
     播放列表、分片与来源验证共用同一套解析，保证「验证能过、播不了」不再发生；
     本机 / 内网地址由 ``proxy.proxies_for`` 强制直连。能直连的主机由
     ``egress`` 判出来后会直接返回 None，不再白绕一圈代理。
     """
     from . import egress
-    override = str((load_config().get("stream") or {}).get("upstream_proxy") or "").strip()
-    return egress.proxies_for(url, override=override)
+    return egress.proxies_for(url)
 
 
 def upstream_headers(target: str, movie_id: int = 0, source_id: int = 0,

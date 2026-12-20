@@ -270,7 +270,7 @@ def _download_cover(url: str, path: Path, site: str) -> bool:
         resp = requests.get(
             url, timeout=min(20, int(scfg.get("timeout", 20) or 20)),
             headers=headers, cookies=_cookie_dict(opts.get("cookie")),
-            proxies=proxies_for(url, override=scfg.get("proxy") or ""),
+            proxies=proxies_for(url),
             verify=outbound_verify_tls(),
         )
         resp.raise_for_status()
@@ -580,7 +580,7 @@ def _probe_http(url: str, scfg: Dict[str, Any],
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             },
             cookies=_cookie_dict(cred.get("cookie")),
-            proxies=proxies_for(url, override=scfg.get("proxy") or ""),
+            proxies=proxies_for(url),
             verify=outbound_verify_tls(),
         )
         return int(getattr(resp, "status_code", 0) or 0), resp.text or ""
@@ -612,10 +612,8 @@ def _probe_cdp(url: str, scfg: Dict[str, Any], code: str = "") -> str:
         from .cdp_fetch import cdp_fetch, has_desktop, is_error_page
 
         base_port = int(scfg.get("chrome_debug_port", 9222) or 9222)
-        proxy = str(scfg.get("proxy") or "").strip()
-        if not proxy:
-            from .proxy import global_proxy
-            proxy = global_proxy()
+        from .proxy import global_proxy
+        proxy = global_proxy()
         needle = str(code or "").lower().replace("-", "")
         text = cdp_fetch(
             url,
@@ -1964,12 +1962,11 @@ def _fetch_page(url: str, cfg: Dict[str, Any], site: str,
     if last_modified:
         headers["If-Modified-Since"] = last_modified
     timeout = _int(options.get("timeout"), _int(scfg.get("timeout"), 20))
-    proxy = scfg.get("proxy") or ""
     resp = None
     for attempt in range(2):
         try:
             resp = http_session().get(url, headers=headers, timeout=timeout,
-                                      proxies=proxies_for(url, override=proxy),
+                                      proxies=proxies_for(url),
                                       verify=outbound_verify_tls())
         except Exception as e:  # noqa: BLE001
             raise NetError("请求失败：%s" % str(e)[:120]) from e

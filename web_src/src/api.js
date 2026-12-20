@@ -349,6 +349,38 @@ export const deleteDedupFiles = (fileIds, deleteFiles = true) =>
   post('/dedup/files/delete', { file_ids: fileIds, delete_files: deleteFiles })
 export const movieVersions = (id) => get(`/movies/${id}/versions`)
 export const getQuality = () => get('/quality')
+/* 通知出口（设置 → 通知） */
+export const getNotifyConfig = () => get('/notify/config')
+export const saveNotifyConfig = (body) => put('/notify/config', body)
+export const testNotify = (body = {}) => post('/notify/test', body)
+export const getNotifyLog = (limit = 20) => get(`/notify/log?limit=${limit}`)
+/* 整理（维护 → 整理） */
+export const organizePreview = (body) => post('/organize/preview', body)
+export const organizeApply = (body) => post('/organize/apply', body)
+export const organizeStatus = () => get('/organize/status')
+export const organizeCancel = () => post('/organize/cancel', {})
+export const organizeUndo = () => post('/organize/undo', {})
+export const organizeLog = () => get('/organize/log')
+/* 最近删除（维护 → 最近删除） */
+export const listTrash = (limit = 100) => get(`/trash?limit=${limit}`)
+export const restoreTrash = (id) => post(`/trash/${id}/restore`, {})
+export const purgeTrash = () => post('/trash/purge', {})
+/* 桌面集成 / 应用内更新 */
+export const getDesktop = () => get('/server/desktop')
+export const setDesktop = (body) => post('/server/desktop', body)
+export const shutdownServer = () => post('/server/shutdown', {})
+export const applyUpdate = () => post('/server/apply-update', {})
+export const applyUpdateStatus = () => get('/server/apply-update/status')
+/* 日志与诊断 */
+export const getLogSummary = () => get('/logs/summary')
+export const listLogFiles = (category = '') => get('/logs/files', { category: category || undefined })
+export const tailLog = (file, lines = 400) => get('/logs/tail', { file, lines })
+export const clearLogs = () => post('/logs/clear', {})
+export const setLogLevel = (level) => post('/logs/level', { level })
+export const openLogDir = () => post('/logs/open-dir', {})
+export const logDownloadUrl = (file) => `${API}/logs/download?file=${encodeURIComponent(file)}`
+export const diagnosticsUrl = ({ redactPaths = false, includeAccess = false } = {}) =>
+  `${API}/logs/diagnostics?redact_paths=${redactPaths ? 1 : 0}&include_access=${includeAccess ? 1 : 0}`
 export const cacheAvatars = () => post('/media/cache-avatars', {})
 export const fillActressAvatars = () => post('/actresses/cache-avatars', {})
 export const fetchActressProfile = (limit = 0) => post(`/actresses/fetch-profile?limit=${limit}`, {})

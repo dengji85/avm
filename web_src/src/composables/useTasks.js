@@ -257,9 +257,11 @@ export function useTasks() {
         list.push(buildOne(key, labels[key], t))
       }
     }
-    // 订阅更新结束后只保留 5 分钟：定时扫描每几小时一次，不适合长期占位
+    // 订阅更新结束后只保留 5 分钟：定时扫描每几小时一次，不适合长期占位。
+    // 必须排除运行中：运行中的订阅已由 activeTasks 展示，否则任务中心会同时出现两条
+    // 一模一样的订阅任务（sub.show 在运行期间就是 true）。
     const sub = state.task.sub_update
-    if (sub.show) {
+    if (sub.show && !sub.running) {
       list.push(buildOne('sub_update', t('tasks.subUpdate'), sub))
     }
     return list

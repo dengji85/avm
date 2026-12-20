@@ -11,6 +11,8 @@ import NfoExportTab from './maintenance/NfoExportTab.vue'
 import AdCheckTab from './maintenance/AdCheckTab.vue'
 import SourceHealthTab from './maintenance/SourceHealthTab.vue'
 import ImportTab from './maintenance/ImportTab.vue'
+import OrganizeTab from './maintenance/OrganizeTab.vue'
+import TrashTab from './maintenance/TrashTab.vue'
 
 // 维护中心导航：左侧竖排固定列出全部入口，直接绑定 state.maintTab。
 // 体检 = 只读诊断，工具 = 一次性动作；全部平铺可见，不折页签、不做下拉
@@ -24,9 +26,11 @@ const CHECK_TABS = [
 ]
 const TOOL_TABS = [
   { id: 'import', label: 'maint.importTab', icon: '📥' },
+  { id: 'organize', label: 'maint.organizeTab', icon: '🗂' },
   { id: 'ad', label: 'maint.adTab', icon: '📢' },
   { id: 'subtitle', label: 'maint.subtitle', icon: '💬' },
   { id: 'export', label: 'maint.export', icon: '⤓' },
+  { id: 'trash', label: 'maint.trashTab', icon: '🗑' },
 ]
 
 const setTab = (id) => { state.maintTab = id }
@@ -78,6 +82,8 @@ const setTab = (id) => { state.maintTab = id }
         <ScrapeFailuresTab v-show="state.maintTab === 'failures'" />
         <ScrapeLogsTab v-show="state.maintTab === 'logs'" />
         <NfoExportTab v-show="state.maintTab === 'export'" />
+        <OrganizeTab v-show="state.maintTab === 'organize'" />
+        <TrashTab v-show="state.maintTab === 'trash'" />
       </div>
     </div>
   </section>

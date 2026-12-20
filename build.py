@@ -6,13 +6,14 @@
     python build.py
 
 产物： dist/AVM-<版本号>.exe（如 AVM-1.12.0.exe）
-- 双击即启动本地服务，打开一个控制台窗口，实时输出日志。
-- 启动后自动打开浏览器访问 Web UI。
+- 双击即启动本地服务，**不弹命令行窗口**（--windowed），系统托盘显示图标，
+  右键可打开界面 / 打开数据目录 / 退出；启动后自动打开浏览器访问 Web UI。
+- 日志分类写入 exe 同级 data/logs/{app,task,error,access}（自动清理，设置页可查看/导出诊断包），启动失败会弹系统提示框。
 - 数据（library.db / covers / avatars / config.json）保存在 exe 同级的 data/ 目录，
   方便整体拷贝备份。
 - 前端静态资源已打包进程序，无需额外文件。
 
-停止：直接关闭控制台窗口，或按 Ctrl+C 优雅退出。
+停止：托盘图标右键 → 退出，或在网页 设置 → 后台与启动 → 退出服务。
 """
 import re
 import os
@@ -82,7 +83,10 @@ try:
     "run.py",
     "--name", DIST_NAME,
     "--onefile",
-    "--console",
+    # 无控制台窗口（桌面版形态：托盘图标 + 浏览器）。日志分类落 data/logs/，
+    # 子进程不闪黑框、启动失败弹窗见 app/desktop_mode.py 与 app/logs.py。
+    "--windowed",
+    "--icon", os.path.join("web_src", "public", "favicon.ico"),
     "--paths", ".",
     "--add-data", "web_dist;web_dist",
     # 竖版海报智能裁切的 YuNet 人脸模型（227KB）：封面裁切是核心体验，随包内置，
@@ -112,6 +116,13 @@ try:
     "--exclude-module", "PIL._avif",
     # watchfiles 是 uvicorn --reload（开发热重载）的可选依赖，打包版用不到
     "--exclude-module", "watchfiles",
+    # playwright 是「在线来源续期」的可选无头浏览器兜底（app/online_refresh.py
+    # 里 try/except 导入）。本机装过它时 PyInstaller 会顺着 import 把整个驱动
+    # （node.exe 95MB+）打进来，包体从 20MB 涨到 62MB；打包版不内置它，
+    # 运行时导入失败会自动降级为静态抓取。
+    "--exclude-module", "playwright",
+    # brotli 同理：httpx 的可选解码器，本机装过就会被顺带带入（约 0.8MB）
+    "--exclude-module", "brotli",
     # 语音对白提取是可选组件（依赖约 170MB + 模型 460MB），
     # 绝不打进主程序：用户需要时另装，用 AVM_ASR_LIBS 指向即可。
     "--exclude-module", "faster_whisper",

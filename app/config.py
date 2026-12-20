@@ -134,18 +134,30 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # 清理时真正删除。避免外置盘/网络盘临时掉线、下载器临时移走文件导致误删数据。
         # 0 = 不保留（扫描发现即清理，即旧行为）。
         "missing_grace_days": 30,
-        # 删除影片文件时是否移入系统回收站（可恢复）。false = 永久删除，不可恢复。
+        # 删除影片文件时是否移入回收站（可恢复）。false = 永久删除，不可恢复。
+        # true：去重 / 劣质片清理进应用内回收站（同盘 .avm_trash，可在「最近删除」还原）；
+        # 影片整部删除（trash_file）仍走系统回收站。
         "delete_to_recycle_bin": True,
+        # 应用内回收站保留天数：超期文件在启动 / 打开「最近删除」时清理
+        "trash_keep_days": 30,
         # 扫描时忽略的临时/未完成文件后缀（下载器边下边写，避免把半成品入库）
         "ignore_suffixes": [".part", ".tmp", ".!qb", ".aria2", ".crdownload", ".downloading", ".partial"],
         # 自动扫描间隔（分钟）。0=关闭，后台会按间隔增量扫描媒体库。
         "auto_scan_interval": 0,
+        # 目录监控：盯住下载目录，一有新文件就自动触发增量扫描（下载完自动入库）。
+        # watch_dirs 可与扫描目录相同，也可以只放下载目录；interval 为轮询秒数。
+        "watch_enabled": False,
+        "watch_dirs": [],
+        "watch_interval_sec": 15,
+        # 监控触发扫描后，是否顺带对未刮削的影片自动刮削
+        "watch_auto_scrape": False,
+        # 文件名包含这些关键词时跳过（大小写不敏感；扫描与目录监控共用）
         "ignore_keywords": ["sample", "trailer", "预告", "花絮", "特典"],
+        # 扫描 / 监控时跳过的目录名（大小写不敏感，如 NAS 缩略图目录、回收站）
         "ignore_dirs": [
             "@eaDir", "#recycle", "$RECYCLE.BIN", "System Volume Information",
             ".git", ".svn", "extrafanart", "extrathumbs", "BDMV", "CERTIFICATE",
         ],
-        "follow_symlinks": False,
     },
     # 在线字幕匹配：只按番号出站查询，绝不上传文件名 / 路径 / 视频内容。
     # 多个源并行检索、限时返回结果，再跨源择优；任何单源失败都不影响其它源。
@@ -182,8 +194,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "assrt_token": "",
         # 自定义字幕源实例：[{name,url,root,fields,hosts,headers,require_code,enabled}]
         "custom_sources": [],
-        # 留空则沿用 scraper.proxy
-        "proxy": "",
         "user_agent": DEFAULT_UA,
     },
     "cover": {
@@ -268,10 +278,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # 未知主机仍先走代理保证能播，同时后台试一次直连；关掉则一律走代理。
         "smart_egress": True,
 
-        # 服务端请求上游（播放列表 / 分片 / 来源验证）时的 HTTP 代理，
-        # 例如 http://127.0.0.1:7890；留空 = 直连（仍会跟随系统环境变量代理）
-        "upstream_proxy": "",
-        # 代理 / 拉播放列表时附加的 Referer 与 UA；留空 = 影片页面地址 + 浏览器 UA
+        # 服务端代拉播放列表 / 分片时附加的 Referer 与 UA；留空 = 影片页面地址 + 浏览器 UA
+        # （出站代理统一在 network.proxy，不再有单独的上游代理）
         "strm_referer": "",
         # full = 完整影片页面地址；origin = 只带站点根地址（部分 CDN 只认这个）
         "strm_referer_mode": "full",
@@ -308,7 +316,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "workers": 4,
         # 每条请求之间的间隔（毫秒），避免把数据源打挂
         "delay_ms": 800,
-        "proxy": "",
+        # 本机 Chrome 调试端口（在线来源续期 / 探测的无头浏览器兜底用；被占用自动顺延）
+        "chrome_debug_port": 9222,
         "user_agent": DEFAULT_UA,
         "overwrite": False,  # 是否覆盖已有的人工编辑结果
         "javbus": {
@@ -391,7 +400,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "server": {
         "host": "127.0.0.1",
         "port": 8770,
-        "open_browser": True,
         # 对外访问地址（可选）：容器 / NAS 端口映射后，进程内只能看到容器网段，
         # 「设置 → 访问」里的地址会指向 172.17.x.x 这类手机连不上的地址。
         # 在这里填 http://192.168.1.10:8770（或用环境变量 AVM_PUBLIC_URL 覆盖），
@@ -439,10 +447,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "update_feed": "https://api.github.com/repos/dengji85/avm/releases/latest",
         # 首次启动引导是否已完成（引导结束后置为 True，换浏览器也不会重复弹）
         "setup_done": False,
-        # 首次向导第 3 步的选择："这台服务会被谁访问"
-        #   private = 只有自己 / 家庭内网    public = 会被公网访问（域名 / 反代 / 端口映射）
-        # 只用于完成页与后续安全提示（是否建议开两步验证），**不直接改认证策略**。
-        "exposure": "private",
     },
     # 浏览器接入（在线资源 / 观看上报）。鉴权仍由全局访问令牌 / 事务 API Key 负责，
     # 这里只控制端点是否启用、是否允许自动建片、观看会话的 method 值。
@@ -490,16 +494,40 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "known_streak_stop": 10,
         # 日期缺失时：keep = 保留提醒 / exclude = 直接过滤
         "unknown_date_policy": "keep",
-        # 资源提供者：本期只有 link（作品页 / 站点搜索页 / 库内来源）
-        "resource_providers": ["link"],
-        "resource_timeout": 8,
         # 单站连续失败多少次后进入冷却
         "site_cooldown_fails": 3,
         "site_cooldown_minutes": 120,
     },
     "ui": {
         "page_size": 60,
-        "default_sort": "added_desc",
+        # 开机自启（仅 Windows 打包版可用；托盘在打包版固定启用，不再提供开关）
+        "auto_start": False,
+    },
+    # 日志与诊断：分类落盘 data/logs/{app,task,error,access}，自动清理，诊断包导出。
+    # 高频轮询请求由中间件折叠（同一 GET 在 access_fold_sec 窗口内只记一条 + 汇总）。
+    "logs": {
+        "enabled": True,
+        "level": "INFO",              # INFO / DEBUG（设置页可临时切 DEBUG，重启恢复）
+        "keep_days": 14,              # app / task 日志保留天数
+        "error_keep_days": 30,        # error 日志保留天数（体积小、价值高）
+        "access_keep_days": 3,        # 访问日志保留天数
+        "max_file_mb": 10,            # 单文件超过则按序号切分
+        "max_total_mb": 200,          # 整个 logs/ 上限，超出从最旧删到 80%
+        "capture_access": True,       # 记录 HTTP 访问日志（静态资源 / 健康检查不记）
+        "access_fold_sec": 60,        # 同一 GET 请求折叠窗口（秒）
+        "access_slow_ms": 1000,       # 超过该耗时（毫秒）的请求每次都记
+    },
+    # 通知出口：订阅新片 / 扫描完成 / 存储盘掉线 / 后台任务结束推到外部渠道。
+    # 渠道配置见 app/notify.py（webhook / bark / ntfy / telegram / wecom / feishu）。
+    "notify": {
+        "enabled": True,
+        "events": {
+            "subscription_new": True,
+            "scan_done": True,
+            "disk_alert": True,
+            "task_done": False,
+        },
+        "channels": [],
     },
     "media": {
         # 媒体资源本地落盘目录（相对于 data/，或填绝对路径以支持独立磁盘/迁移）
@@ -553,11 +581,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "base_url": "",
         # API Key 是凭据：GET /config 已剥除，前端只显示是否已设置
         "api_key": "",
-        # 进度同步用（P1），留空不影响刷新
-        "user_id": "",
-        # library = POST /Library/Refresh（一次刷全库）
-        # item    = 逐条刷新（需片匣 ↔ Emby 条目映射，暂未实现，等同 library）
-        "refresh_mode": "library",
         # 批量刮削会生成上千次落盘，合并成一次刷新，避免把 Emby 打爆
         "refresh_debounce_sec": 30,
     },
@@ -784,6 +807,40 @@ def _migrate_legacy(cfg: Dict[str, Any]) -> bool:
         sub["providers"] = providers
         sub["sources_migrated_v2"] = True
         changed = True
+
+    # 代理收敛：旧版分系统代理（scraper.proxy / stream.upstream_proxy / subtitles.proxy）
+    # 合并进全局 network.proxy（全局为空时才搬），随后删除这些隐藏覆盖键 ——
+    # 否则老配置里残留的值会在界面上看不到、却悄悄覆盖「通用 → 网络」里的代理。
+    net = cfg.get("network")
+    if not isinstance(net, dict):
+        net = {}
+        cfg["network"] = net
+    if not str(net.get("proxy") or "").strip():
+        for sec_name, key in (("scraper", "proxy"), ("stream", "upstream_proxy"), ("subtitles", "proxy")):
+            sec = cfg.get(sec_name)
+            if isinstance(sec, dict):
+                val = str(sec.get(key) or "").strip()
+                if val:
+                    net["proxy"] = val
+                    changed = True
+                    break
+    # 清理已删除的无用键（deep merge 会把用户旧 config.json 里的残留带回来）
+    for sec_name, keys in (
+        ("scraper", ("proxy",)),
+        ("stream", ("upstream_proxy",)),
+        ("subtitles", ("proxy",)),
+        ("library", ("follow_symlinks",)),
+        ("subscription", ("resource_providers", "resource_timeout")),
+        ("ui", ("default_sort",)),
+        ("server", ("open_browser", "exposure")),
+        ("emby", ("user_id", "refresh_mode")),
+    ):
+        sec = cfg.get(sec_name)
+        if isinstance(sec, dict):
+            for k in keys:
+                if k in sec:
+                    sec.pop(k, None)
+                    changed = True
     return changed
 
 
@@ -880,6 +937,10 @@ def public_config(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
         for s in (subtitles.get("custom_sources") or []):
             if isinstance(s, dict):
                 s.pop("headers", None)
+    # 通知渠道里 url / token / key 都是凭据（webhook 地址带 key），走专用接口脱敏
+    notify = data.get("notify")
+    if isinstance(notify, dict):
+        notify.pop("channels", None)
     return data
 
 

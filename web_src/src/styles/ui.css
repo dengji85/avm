@@ -533,3 +533,41 @@ input[type='range'] { accent-color: var(--c-primary); cursor: pointer; height: a
   letter-spacing: -.02em;
 }
 .stat-label { font-size: var(--fs-sm); color: var(--c-text-3); margin-top: 2px; }
+
+/* ================= 防窥模式（body.discreet） =================
+   一键模糊封面 / 预览画面 / 标题 / 番号 / 女优名，只影响显示，不改任何数据。
+   由顶栏（或发现页顶栏）眼睛按钮、Ctrl+Shift+B 切换；状态存 localStorage。
+   隐私优先：用 !important 压过组件 scoped 样式。 */
+body.discreet img,
+body.discreet video {
+  filter: blur(22px) saturate(.65) !important;
+  transition: filter .12s ease;
+}
+body.discreet .disc-hero__bg { filter: blur(26px) saturate(.6) !important; }
+/* 品牌 logo 不模糊（不影响隐私） */
+body.discreet .about-logo,
+body.discreet .ob-logo,
+body.discreet .disc-top__logo,
+body.discreet .logo { filter: none !important; }
+/* 文本：卡片标题 / 番号 / 女优名 / 标签、发现页海报文案、详情抽屉、女优墙、文件名 */
+body.discreet .card .title,
+body.discreet .card .cd,
+body.discreet .card .meta-act,
+body.discreet .card .meta-tags,
+body.discreet .card .sub,
+body.discreet .card .card-reason,
+body.discreet .disc-hero__code,
+body.discreet .disc-hero__title,
+body.discreet .disc-hero__eyebrow,
+body.discreet .dh-title,
+body.discreet .dd-name,
+body.discreet .dd-code,
+body.discreet .dd-acts-names,
+body.discreet .dhi-title,
+body.discreet .badge.code,
+body.discreet .a-name,
+body.discreet .fname,
+body.discreet .subm-name {
+  filter: blur(7px) !important;
+  user-select: none;
+}

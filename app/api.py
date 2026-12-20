@@ -49,22 +49,30 @@ from .routers import ai_actions as _ai_actions_api  # noqa: E402
 from .routers import covers as _covers_api          # noqa: E402
 from .routers import ext as _ext_api                # noqa: E402
 from .routers import ingest as _ingest_api          # noqa: E402
+from .routers import logs as _logs_api              # noqa: E402
 from .routers import markers as _markers_api        # noqa: E402
 from .routers import metatube as _metatube_api      # noqa: E402
+from .routers import notify as _notify_api          # noqa: E402
+from .routers import organize as _organize_api      # noqa: E402
 from .routers import subscriptions as _subscriptions_api  # noqa: E402
 from .routers import subtitles as _subtitles_api    # noqa: E402
 from .routers import tags as _tags_api              # noqa: E402
+from .routers import trash as _trash_api            # noqa: E402
 
 router.include_router(_adcheck_api.router)
 router.include_router(_ai_actions_api.router)
 router.include_router(_covers_api.router)
 router.include_router(_ext_api.router)
 router.include_router(_ingest_api.router)
+router.include_router(_logs_api.router)
 router.include_router(_markers_api.router)
 router.include_router(_metatube_api.router)
+router.include_router(_notify_api.router)
+router.include_router(_organize_api.router)
 router.include_router(_subscriptions_api.router)
 router.include_router(_subtitles_api.router)
 router.include_router(_tags_api.router)
+router.include_router(_trash_api.router)
 
 #: 在线字幕来源的展示名（登记时存的是 provider id，打分与配置都按 id 走）
 _ONLINE_SUB_LABELS = {
@@ -169,6 +177,13 @@ def remove_movie(movie_id: int, delete_file: bool = False, trash_file: bool = Fa
                 try:
                     os.remove(f["path"])
                     deleted.append(f["path"])
+                    try:
+                        from . import trash as trash_mod
+                        trash_mod.record_permanent(
+                            conn, f["path"], file_id=int(f.get("id") or 0),
+                            movie_id=movie_id, size=int(f.get("size") or 0), note="remove_movie")
+                    except Exception:  # noqa: BLE001 记录失败不影响删除
+                        pass
                 except OSError:
                     failed.append(f["path"])
         elif trash_file:
@@ -177,6 +192,13 @@ def remove_movie(movie_id: int, delete_file: bool = False, trash_file: bool = Fa
                     continue
                 if _send_to_trash(f["path"]):
                     trashed.append(f["path"])
+                    try:
+                        from . import trash as trash_mod
+                        trash_mod.record_system_trash(
+                            conn, f["path"], file_id=int(f.get("id") or 0),
+                            movie_id=movie_id, size=int(f.get("size") or 0), note="remove_movie")
+                    except Exception:  # noqa: BLE001
+                        pass
                 else:
                     failed.append(f["path"])
         # 删库行的同时清掉它独占的软件数据（封面/预览/字幕/证据图/转封装缓存）
@@ -1133,6 +1155,17 @@ def check_missing() -> Dict[str, Any]:
     with db() as conn:
         result = store.check_missing_files(conn)
         conn.commit()
+    down = [r for r in (result.get("roots") or []) if not r.get("usable")]
+    if down:
+        try:
+            from . import notify
+            notify.event(
+                "disk_alert", "片匣：存储位置不可用",
+                "以下目录当前不可用，其下影片未参与缺失判定：\n" +
+                "\n".join(str(r.get("path") or "") for r in down),
+                url="/#/maintenance", key=",".join(sorted(str(r.get("path") or "") for r in down)))
+        except Exception:  # noqa: BLE001 通知失败不影响核对结果
+            pass
     return {"ok": True, **result}
 
 
@@ -4218,6 +4251,9 @@ def check_update(channel: str = Query("stable")) -> Dict[str, Any]:
         "update_available": False,
         "latest": APP_VERSION,
         "download_url": "",
+        "asset_url": "",
+        "asset_name": "",
+        "asset_size": 0,
         "released": "",
         "notes": "",
         "error": "",
@@ -4269,6 +4305,15 @@ def check_update(channel: str = Query("stable")) -> Dict[str, Any]:
             tag = str(feed.get("tag_name") or "")
             latest = tag[1:] if tag.startswith("v") or tag.startswith("V") else tag
             download_url = feed.get("html_url") or ""
+            # 应用内更新用：找 Release 里的 Windows exe 资产
+            for asset in (feed.get("assets") or []):
+                if not isinstance(asset, dict):
+                    continue
+                if str(asset.get("name") or "").lower().endswith(".exe"):
+                    result["asset_url"] = asset.get("browser_download_url") or ""
+                    result["asset_name"] = asset.get("name") or ""
+                    result["asset_size"] = int(asset.get("size") or 0)
+                    break
             notes = feed.get("body") or ""
             published = feed.get("published_at") or feed.get("created_at") or ""
             if published:
@@ -4294,6 +4339,129 @@ def check_update(channel: str = Query("stable")) -> Dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         result["error"] = f"无法获取更新信息：{e}"
     return result
+
+
+# ------------------------------------------------------------------ 应用内更新（仅打包版 exe）
+_UPDATE_JOB: Dict[str, Any] = {"running": False, "percent": 0, "message": "",
+                               "error": "", "ready": False, "version": ""}
+_UPDATE_LOCK = threading.Lock()
+
+
+@router.get("/server/apply-update/status")
+def apply_update_status() -> Dict[str, Any]:
+    with _UPDATE_LOCK:
+        return dict(_UPDATE_JOB)
+
+
+def _apply_update_run(url: str, latest: str) -> None:
+    """下载新 exe → 替换当前 exe → 拉起新进程并退出。"""
+    import shutil as _shutil
+    from .proxy import proxies_for
+    try:
+        exe = sys.executable
+        tmp = Path(tempfile.gettempdir()) / ("AVM-update-%s.exe" % (latest or "new"))
+        with requests.get(url, stream=True, timeout=60, proxies=proxies_for(url),
+                          headers={"User-Agent": "AVM-updater"}) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(256 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        with _UPDATE_LOCK:
+                            _UPDATE_JOB["percent"] = min(95, int(done * 100 / total))
+                            _UPDATE_JOB["message"] = "下载中 %d / %d MB" % (
+                                done // 1048576, max(1, total // 1048576))
+        if not tmp.exists() or tmp.stat().st_size < 5 * 1024 * 1024:
+            raise RuntimeError("下载文件不完整")
+        old = exe + ".old"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+        except OSError:
+            pass
+        os.replace(exe, old)
+        _shutil.move(str(tmp), exe)
+        with _UPDATE_LOCK:
+            _UPDATE_JOB.update(percent=100, message="更新完成，正在重启…", ready=True, running=False)
+        try:
+            from . import metatube
+            metatube.shutdown()
+        except Exception:
+            pass
+        subprocess.Popen([exe] + list(sys.argv[1:]), close_fds=True)
+        os._exit(0)
+    except Exception as exc:  # noqa: BLE001
+        with _UPDATE_LOCK:
+            _UPDATE_JOB.update(running=False, error=str(exc)[:200],
+                               message="更新失败：%s" % str(exc)[:160])
+
+
+@router.post("/server/apply-update")
+def apply_update() -> Dict[str, Any]:
+    """下载并替换为最新 exe（仅打包版）。源码 / Docker 请按常规方式升级。"""
+    if not getattr(sys, "frozen", False):
+        raise HTTPException(400, "仅打包版（exe）支持应用内更新，源码 / Docker 请按常规方式升级")
+    with _UPDATE_LOCK:
+        if _UPDATE_JOB.get("running"):
+            return {"ok": True, **dict(_UPDATE_JOB)}
+    info = check_update("stable")
+    if not info.get("update_available"):
+        raise HTTPException(400, "当前已是最新版本")
+    asset_url = str(info.get("asset_url") or "")
+    if not asset_url:
+        raise HTTPException(400, "更新源没有提供 exe 下载地址")
+    with _UPDATE_LOCK:
+        _UPDATE_JOB.update(running=True, percent=0, message="开始下载…", error="",
+                           ready=False, version=str(info.get("latest") or ""))
+    submit_task(_apply_update_run, asset_url, str(info.get("latest") or ""))
+    return {"ok": True, **apply_update_status()}
+
+
+# ------------------------------------------------------------------ 桌面集成（托盘 / 开机自启）
+@router.get("/server/desktop")
+def get_desktop() -> Dict[str, Any]:
+    from . import logs, tray
+    return {
+        "tray_supported": tray.tray_supported(),
+        "tray_running": tray.active(),
+        "autostart_supported": tray.autostart_supported(),
+        "autostart": tray.autostart_enabled(),
+        "self_update": bool(getattr(sys, "frozen", False)),
+        "log_dir": str(logs.logs_dir()) if getattr(sys, "frozen", False) else "",
+    }
+
+
+@router.post("/server/desktop")
+def set_desktop(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    from . import tray
+    if "autostart" in payload:
+        if not tray.autostart_supported():
+            raise HTTPException(400, "开机自启仅在 Windows 打包版可用")
+        if not tray.set_autostart(bool(payload.get("autostart"))):
+            raise HTTPException(500, "写入开机自启设置失败")
+    return get_desktop()
+
+
+@router.post("/server/shutdown")
+def shutdown_server(request: Request) -> Dict[str, Any]:
+    """退出服务（仅打包版桌面程序）。
+
+    无控制台后没有「关窗口」这条路，网页设置页的「退出服务」按钮是托盘的兜底：
+    托盘异常或被关掉时仍能停掉后台服务。只允许本机发起的已登录请求。
+    """
+    if not getattr(sys, "frozen", False):
+        raise HTTPException(400, "仅打包版（exe）支持网页退出服务；源码 / Docker 请用 Ctrl+C 或 docker stop")
+    client = (request.client.host if request.client else "") or ""
+    if client not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "只允许从本机退出服务")
+    from . import tray
+    threading.Timer(0.4, tray.quit_app).start()
+    return {"ok": True, "message": "服务正在退出"}
 
 
 @router.get("/server/qr")

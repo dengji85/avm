@@ -93,5 +93,12 @@ def _run() -> None:
                      message=f"已处理 {idx}/{total}")
         _set(running=False, finished_at=int(time.time()),
              message=f"完成：{tagged} 个文件标签" + (f"，{failed} 部失败" if failed else ""))
+        try:
+            from . import notify
+            notify.event("task_done", "片匣：文件名标签重算完成",
+                         f"处理 {tagged} 个文件标签" + (f"，{failed} 部失败" if failed else ""),
+                         url="/#/maintenance")
+        except Exception:  # noqa: BLE001 通知失败不影响任务
+            pass
     except Exception as exc:                       # 任务级异常写进状态，不外抛
         _set(running=False, finished_at=int(time.time()), message=f"失败：{exc}")

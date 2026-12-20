@@ -28,7 +28,6 @@ SECRET_PATHS = {
     "subtitles.assrt_token",
     "subtitles.custom_sources",
     "network.proxy",
-    "scraper.proxy",
     "scraper.javbus.cookie",
     "scraper.javdb.cookie",
     "scraper.avwiki.cookie",
@@ -116,7 +115,7 @@ FIELDS: Dict[str, Dict[str, Any]] = {f["path"]: f for f in [
     # ---------------- 播放 / 在线来源 ----------------
     _f("stream.auto_remux", "自动重封装", "浏览器播放失败时自动用 ffmpeg 重封装为 MP4 再试", "bool"),
     _f("stream.remux_cache_mb", "重封装缓存上限", "重封装缓存目录大小上限 MB，0 表示不限制", "int", min_=0),
-    _f("stream.strm_proxy", "STRM 走服务端代理", "网络串流是否经本服务中转；源站有防盗链时打开", "bool"),
+    _f("stream.strm_proxy", "串流经服务端中转", "网络串流（.strm）是否经本服务中转；源站有防盗链或跨域限制时打开", "bool"),
     _f("stream.hls_direct", "HLS 浏览器直连", "HLS 交给浏览器直连原始 m3u8，不经过服务端代理", "bool"),
     _f("stream.auto_renew", "自动续期", "播放前等待同步换新地址，并在后台巡检过期来源", "bool"),
     _f("stream.auto_renew_interval", "续期间隔", "后台巡检间隔（分钟），<=0 关闭", "int", min_=0, max_=1440),
@@ -150,7 +149,6 @@ FIELDS: Dict[str, Dict[str, Any]] = {f["path"]: f for f in [
 
     # ---------------- 界面 / 媒体 ----------------
     _f("ui.page_size", "列表每页数量", "影片列表默认每页数量", "int", min_=12, max_=200),
-    _f("ui.default_sort", "默认排序", "影片列表默认排序字段", "str"),
     _f("media.poster_strategy", "竖版海报策略", "face 智能定位 / right 右侧 / center 居中 / fit 整图", "enum",
        enum=("face", "right", "center", "fit")),
     _f("media.poster_dmm", "DMM 官方海报", "是否向 DMM 抓官方竖版海报", "bool"),

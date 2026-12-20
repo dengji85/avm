@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { state, NAV_TABS, NAV_MORE, NAV_ICONS, goSearch, toggleTheme } from '../state.js'
+import { state, NAV_TABS, NAV_MORE, NAV_ICONS, goSearch, toggleTheme, toggleDiscreet } from '../state.js'
 import { useTasks, pct, etaSec, phaseLabel, fmtDur, fetchScrapeLogs } from '../composables/useTasks.js'
 import { aiStatus, aiSearchIntent, getSession, logout, subUnread } from '../api.js'
 import { toast, fmtAgo } from '../utils.js'
@@ -9,6 +9,12 @@ import NavMenu from './NavMenu.vue'
 
 const emit = defineEmits(['search'])
 const { anyRunning, activeTasks, lastFinished, taskHistory, overallPct, abort, clearHistory } = useTasks()
+/* 进行中 + 最近完成合并展示；按 key 去重（进行中优先），防止同一任务在两处同时出现 */
+const taskList = computed(() => {
+  const active = activeTasks.value
+  const seen = new Set(active.map((x) => x.key))
+  return [...active, ...lastFinished.value.filter((x) => !seen.has(x.key))]
+})
 
 /* 品牌图标 */
 const logoUrl = `${import.meta.env.BASE_URL}logo.svg`
@@ -18,6 +24,11 @@ const openHistory = ref(new Set()) // 展开的历史记录 id 集合
 const searchEl = ref(null)
 const kw = ref(state.q)
 const aiEnabled = ref(false)
+function onDiscreet() {
+  const on = toggleDiscreet()
+  toast(t(on ? 'nav.discreetOnToast' : 'nav.discreetOffToast'), 'ok', 1800)
+}
+
 const semantic = ref(false)       // 语义搜索模式
 const semanticBusy = ref(false)
 const semanticActive = ref(false) // 当前是否为语义搜索结果
@@ -265,14 +276,14 @@ async function setScrapeFilter(taskId, f) {
 
           <!-- 进行中：当前运行 / 最近一次完成的任务 -->
           <div class="tp-section">
-            <div v-if="!activeTasks.length && !lastFinished.length" class="tp-idle">
+            <div v-if="!taskList.length" class="tp-idle">
               <div class="tp-idle-ico">✓</div>
               <p class="muted">{{ $t('tasks.noRunning') }}</p>
               <p class="muted sm">{{ $t('tasks.idleHint') }}</p>
             </div>
 
             <div
-              v-for="t in [...activeTasks, ...lastFinished]"
+              v-for="t in taskList"
               :key="t.key"
               class="tp-item"
               :class="{ done: !t.running }"
@@ -443,6 +454,10 @@ async function setScrapeFilter(taskId, f) {
       <button class="btn ghost icon" @click="state.guideOpen = true" :data-tip="$t('guide.help')">?</button>
       <button v-if="canLogout" class="btn ghost icon" @click="doLogout" :data-tip="$t('nav.logout')">⎋</button>
       <button class="btn ghost icon" @click="toggleTheme" :data-tip="state.theme === 'dark' ? $t('nav.themeLight') : $t('nav.themeDark')">{{ themeIcon }}</button>
+      <button class="btn ghost icon" :class="{ active: state.discreet }" @click="onDiscreet" :data-tip="state.discreet ? $t('nav.discreetOff') : $t('nav.discreetOn')" :aria-pressed="state.discreet">
+        <svg v-if="state.discreet" class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 6.2A10.4 10.4 0 0 1 12 6c6.4 0 10 6 10 6a17.7 17.7 0 0 1-3.2 3.9M6.3 6.6C3.6 8.4 2 12 2 12s3.6 6 10 6c1.6 0 3-.3 4.3-.9"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
+        <svg v-else class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
       <button class="btn ghost icon" :class="{ active: state.view === 'settings' }" @click="state.view = 'settings'" :data-tip="$t('nav.settings')"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
     </div>
   </header>

@@ -697,7 +697,6 @@ def download(url: str, cfg: Dict[str, Any], referer: str = "") -> Optional[bytes
     if not url or not url.lower().startswith(("http://", "https://")):
         return None
     scraper = cfg.get("scraper", {})
-    proxy = scraper.get("proxy") or ""
     timeout = cfg.get("cover", {}).get("timeout", 20)
     ref = referer or url
     low_url = url.lower()
@@ -713,9 +712,9 @@ def download(url: str, cfg: Dict[str, Any], referer: str = "") -> Optional[bytes
         "Accept-Encoding": "gzip, deflate",
     }
 
-    data = _download_urllib(url, headers, proxy, timeout)
+    data = _download_urllib(url, headers, timeout)
     if data is None:
-        data = _download_requests(url, headers, proxy, timeout)
+        data = _download_requests(url, headers, timeout)
     if data is None:
         return None
     if not _looks_like_image(data):
@@ -724,14 +723,14 @@ def download(url: str, cfg: Dict[str, Any], referer: str = "") -> Optional[bytes
     return data
 
 
-def _download_requests(url: str, headers: Dict[str, str], proxy: str, timeout: int) -> Optional[bytes]:
+def _download_requests(url: str, headers: Dict[str, str], timeout: int) -> Optional[bytes]:
     """requests 方式下载（回退用）。"""
     try:
         import requests
     except ImportError:
         return None
     from .proxy import proxies_for
-    proxies = proxies_for(url, override=proxy)
+    proxies = proxies_for(url)
     try:
         resp = requests.get(url, timeout=timeout, headers=headers, proxies=proxies)
         resp.raise_for_status()
@@ -740,7 +739,7 @@ def _download_requests(url: str, headers: Dict[str, str], proxy: str, timeout: i
         return None
 
 
-def _download_urllib(url: str, headers: Dict[str, str], proxy: str, timeout: int) -> Optional[bytes]:
+def _download_urllib(url: str, headers: Dict[str, str], timeout: int) -> Optional[bytes]:
     """urllib（标准库）方式下载。
 
     优先使用 urllib 是因为部分本地代理会对 requests/urllib3 的 TLS 指纹返回 403，
@@ -759,8 +758,8 @@ def _download_urllib(url: str, headers: Dict[str, str], proxy: str, timeout: int
                 if v == url:
                     headers[k] = enc_url
             url = enc_url
-        proxy_handler = urllib.request.ProxyHandler(
-            {"http": proxy, "https": proxy} if proxy else {})
+        from .proxy import proxies_for
+        proxy_handler = urllib.request.ProxyHandler(proxies_for(url) or {})
         # 证书校验默认开启（出站中间人防护）；只有用户显式设置
         # server.insecure_skip_verify = true 时才降级为不校验。
         ctx = outbound_ssl_context()

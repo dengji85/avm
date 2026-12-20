@@ -17,8 +17,12 @@ import {
   listApiKeys, createApiKey, revokeApiKey,
   embyStatus, embyTest, embyRefresh, listSubtitleSources, tagRules,
   saveTagRules as apiSaveTagRules, testTagRules,
+  getNotifyConfig, saveNotifyConfig, testNotify as apiTestNotify,
+  getDesktop, setDesktop as apiSetDesktop, shutdownServer, applyUpdate, applyUpdateStatus,
+  getLogSummary, listLogFiles, tailLog, clearLogs, setLogLevel, openLogDir,
+  logDownloadUrl, diagnosticsUrl,
 } from '../api.js'
-import { toast, confirmDialog, fmtAgo, fmtDateTime, prettyHostPath, setSiteTitle, isLocalHost } from '../utils.js'
+import { toast, confirmDialog, fmtAgo, fmtDateTime, fmtSize, prettyHostPath, setSiteTitle, isLocalHost } from '../utils.js'
 import { useTasks } from '../composables/useTasks.js'
 import { basicOnly, setBasicOnly, resetGuide } from '../composables/useGuide.js'
 import { aiWorkspace } from '../composables/aiWorkspace.js'
@@ -32,10 +36,12 @@ const { runScan, runScrape } = useTasks()
 const TABS = [
   ['general', 'settings.tab.general'],
   ['library', 'settings.tab.library'],
+  ['play', 'settings.tab.play'],
   ['scraper', 'settings.tab.scraper'],
   ['tags', 'settings.tab.tags'],
   ['subtitles', 'settings.tab.subtitles'],
   ['ingest', 'settings.tab.ingest'],
+  ['notify', 'settings.tab.notify'],
   ['remote', 'settings.tab.remote'],
   ['privacy', 'settings.tab.privacy'],
   ['ext', 'settings.tab.ext'],
@@ -49,11 +55,13 @@ const visibleTabs = computed(() => basicOnly.value ? TABS.filter((x) => BASIC_TA
 /* 分类图标：统一的线性 SVG path（stroke=currentColor），跟随选中态配色 */
 const TAB_ICONS = {
   general: 'M4 7h16M4 12h16M4 17h16M9 5v4M15 10v4M8 15v4',
+  play: 'M8 5.5v13l10.5-6.5z',
   library: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   scraper: 'M10.5 3a7.5 7.5 0 1 0 4.7 13.4l4.7 4.7 1.4-1.4-4.7-4.7A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z',
   tags: 'M3 12l9-9h6a3 3 0 0 1 3 3v6l-9 9zM16 8h.01',
   subtitles: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 3V6a1 1 0 0 1 1-1zM7 10h6M7 13h9',
   ingest: 'M10 3a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5V11h1a2 2 0 1 1 0 4h-1v3.5a1.5 1.5 0 0 1-1.5 1.5H12v-1a2 2 0 1 0-4 0v1H4.5A1.5 1.5 0 0 1 3 18.5V15H2a2 2 0 1 1 0-4h1V7.5A1.5 1.5 0 0 1 4.5 6H8V5a2 2 0 0 1 2-2z',
+  notify: 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
   remote: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z',
   privacy: 'M6 10V7a6 6 0 0 1 12 0v3M5 10h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM12 15v2',
   ext: 'M3 8h18v12H3zM8 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18M10 13v2h4v-2',
@@ -78,11 +86,10 @@ const cfg = reactive({
     fanart_download: true, poster_strategy: 'right', poster_dmm: true },
   // 导出到媒体目录的工具整体搬到了 维护页 → 导出（含其配置），这里只留 Emby 联动
   emby: {
-    enabled: false, base_url: '', api_key: '', user_id: '',
-    refresh_mode: 'library', refresh_debounce_sec: 30,
+    enabled: false, base_url: '', api_key: '', refresh_debounce_sec: 30,
   },
   scraper: {
-    order: [], timeout: 20, delay_ms: 0, workers: 4, proxy: '', overwrite: false,
+    order: [], timeout: 20, delay_ms: 0, workers: 4, overwrite: false,
     chrome_debug_port: 9222,
     avwiki: { base_url: '', cookie: '' },
     javbus: { base_url: '', cookie: '' },
@@ -99,12 +106,11 @@ const cfg = reactive({
   // 全局网络代理：刮削、封面、字幕、播放与验证共用一个出口
   network: { proxy: '' },
   stream: {
-    auto_remux: true, remux_cache_mb: 4096, strm_proxy: false, hls_direct: false,
-    upstream_proxy: '',
+    auto_remux: true, strm_proxy: false, hls_direct: false,
     auto_renew: true, auto_renew_interval: 10, renew_cooldown: 30,
     browser_refresh: true, browser_timeout: 30,
-    prefer_subtitle: true, prefer_quality: true, probe_media: true, probe_timeout: 30,
-    cache_segments: true, cache_mb: 64, cache_ttl: 300,
+    prefer_subtitle: true, prefer_quality: true, probe_media: true,
+    cache_segments: true, cache_mb: 64,
     disk_cache: true, disk_cache_mb: 6144,
     prefetch_count: 20, prefetch_workers: 4, smart_egress: true,
     idle_prefetch: true, idle_prefetch_seconds: 300, idle_prefetch_workers: 2,
@@ -353,6 +359,7 @@ function saveSubtitles() {
 /* 文本镜像（数组 ↔ 逗号串） */
 const ignoreText = ref('')
 const extText = ref('')
+const watchDirsText = ref('')
 const jsonText = ref('{}')
 const htmlText = ref('{}')
 const corsText = ref('')
@@ -372,11 +379,11 @@ async function load() {
     cfg.cover = Object.assign({ auto_local: false, download: false }, c.cover)
     cfg.network = Object.assign({ proxy: '' }, c.network)
     cfg.stream = Object.assign(
-      { auto_remux: true, remux_cache_mb: 4096, strm_proxy: false, hls_direct: false,
-        upstream_proxy: '', auto_renew: true, auto_renew_interval: 10, renew_cooldown: 30,
+      { auto_remux: true, strm_proxy: false, hls_direct: false,
+        auto_renew: true, auto_renew_interval: 10, renew_cooldown: 30,
         browser_refresh: true, browser_timeout: 30,
-        prefer_subtitle: true, prefer_quality: true, probe_media: true, probe_timeout: 30,
-        cache_segments: true, cache_mb: 64, cache_ttl: 300,
+        prefer_subtitle: true, prefer_quality: true, probe_media: true,
+        cache_segments: true, cache_mb: 64,
         disk_cache: true, disk_cache_mb: 6144,
         prefetch_count: 20, prefetch_workers: 4, smart_egress: true,
         idle_prefetch: true, idle_prefetch_seconds: 300, idle_prefetch_workers: 2,
@@ -391,13 +398,13 @@ async function load() {
       c.media,
     )
     cfg.emby = Object.assign(
-      { enabled: false, base_url: '', api_key: '', user_id: '', refresh_mode: 'library', refresh_debounce_sec: 30 },
+      { enabled: false, base_url: '', api_key: '', refresh_debounce_sec: 30 },
       c.emby,
     )
     // 后端不下发 api_key，只能问「有没有设过」
     loadEmby()
     cfg.scraper = Object.assign(
-      { order: [], timeout: 20, delay_ms: 0, workers: 4, proxy: '', overwrite: false, chrome_debug_port: 9222, avwiki: {}, javbus: {}, javdb: {}, http_json: {}, http_html: {} },
+      { order: [], timeout: 20, delay_ms: 0, workers: 4, overwrite: false, chrome_debug_port: 9222, avwiki: {}, javbus: {}, javdb: {}, http_json: {}, http_html: {} },
       c.scraper,
     )
     cfg.scraper.avwiki = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.avwiki)
@@ -421,6 +428,7 @@ async function load() {
 
     ignoreText.value = (cfg.library.ignore_keywords || []).join(', ')
     extText.value = (cfg.library.video_extensions || []).join(', ')
+    watchDirsText.value = (cfg.library.watch_dirs || []).join('\n')
     jsonText.value = JSON.stringify(cfg.scraper.http_json || {}, null, 2)
     htmlText.value = JSON.stringify(cfg.scraper.http_html || {}, null, 2)
 
@@ -508,13 +516,10 @@ async function saveLibrary() {
         auto_scan_interval: autoScan.value ? Math.max(1, Number(autoScanInterval.value) || 10) : 0,
         missing_grace_days: Math.max(0, Number(cfg.library.missing_grace_days) || 0),
         delete_to_recycle_bin: !!cfg.library.delete_to_recycle_bin,
-      },
-      network: { proxy: (cfg.network.proxy || '').trim() },
-      stream: {
-        auto_remux: !!cfg.stream.auto_remux,
-        remux_cache_mb: Math.max(0, Number(cfg.stream.remux_cache_mb) || 0),
-        strm_proxy: !!cfg.stream.strm_proxy,
-        hls_direct: !!cfg.stream.hls_direct,
+        watch_enabled: !!cfg.library.watch_enabled,
+        watch_dirs: watchDirsText.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        watch_interval_sec: Math.max(3, Number(cfg.library.watch_interval_sec) || 15),
+        watch_auto_scrape: !!cfg.library.watch_auto_scrape,
       },
       cover: { auto_local: !!cfg.cover.auto_local, download: !!cfg.cover.download },
       media: {
@@ -530,6 +535,14 @@ async function saveLibrary() {
     toast(t('settings.libSaved'), 'ok')
     await load()
   } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
+}
+
+/* 网络代理：所有出站请求共用这一个出口（通用 → 网络） */
+async function saveNetwork() {
+  try {
+    await putConfig({ network: { proxy: (cfg.network.proxy || '').trim() } })
+    toast(t('settings.libSaved'), 'ok')
+  } catch (e) { toast(e.message, 'err'); load() }
 }
 
 /* ---------------- Emby 联动（导出工具整体搬到了维护页 → 导出） ---------------- */
@@ -554,8 +567,6 @@ async function saveEmby() {
       emby: {
         enabled: !!cfg.emby.enabled,
         base_url: (cfg.emby.base_url || '').toString().trim(),
-        user_id: (cfg.emby.user_id || '').toString().trim(),
-        refresh_mode: cfg.emby.refresh_mode || 'library',
         refresh_debounce_sec: Math.max(1, Number(cfg.emby.refresh_debounce_sec) || 30),
       },
     }
@@ -783,11 +794,6 @@ async function saveIngest() {
   saving.value = true
   try {
     const origins = corsText.value.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean)
-    let extra = {}
-    try {
-      extra = JSON.parse(extraHeadersText.value || '{}')
-      if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new Error('bad')
-    } catch (e) { toast(t('settings.ingestHeadersBad'), 'err'); return }
     await putConfig({
       ingest: {
         enabled: !!cfg.ingest.enabled,
@@ -799,36 +805,56 @@ async function saveIngest() {
       },
       // CORS 由启动时注册的中间件读取，改动需重启服务；用户脚本无需配置
       server: { cors_origins: origins },
-      // 留空 = 自动用影片页面站点作为 Referer、浏览器 UA
+    })
+    toast(t('settings.ingestSaved'), 'ok')
+    await load()
+  } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
+}
+
+/* 网页播放：基础项 + 高级项统一保存（替代原先分散在「媒体库」「浏览器接入」两处的保存） */
+async function savePlayback() {
+  let extra = {}
+  try {
+    extra = JSON.parse(extraHeadersText.value || '{}')
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new Error('bad')
+  } catch (e) { toast(t('settings.ingestHeadersBad'), 'err'); return }
+  saving.value = true
+  try {
+    const clamp = (v, lo, hi, dft) => Math.max(lo, Math.min(hi, Number(v) || dft))
+    await putConfig({
       stream: {
+        auto_remux: !!cfg.stream.auto_remux,
+        hls_direct: !!cfg.stream.hls_direct,
+        strm_proxy: !!cfg.stream.strm_proxy,
+        auto_renew: !!cfg.stream.auto_renew,
+        probe_media: !!cfg.stream.probe_media,
+        prefer_subtitle: !!cfg.stream.prefer_subtitle,
+        prefer_quality: !!cfg.stream.prefer_quality,
+        disk_cache: !!cfg.stream.disk_cache,
+        disk_cache_mb: Math.max(0, Math.min(102400, Number(cfg.stream.disk_cache_mb) || 0)),
+        auto_renew_interval: clamp(cfg.stream.auto_renew_interval, 2, 1440, 10),
+        renew_cooldown: clamp(cfg.stream.renew_cooldown, 1, 1440, 30),
+        browser_refresh: !!cfg.stream.browser_refresh,
+        browser_timeout: clamp(cfg.stream.browser_timeout, 8, 120, 30),
+        cache_segments: !!cfg.stream.cache_segments,
+        cache_mb: Math.max(0, Math.min(2048, Number(cfg.stream.cache_mb) || 0)),
+        prefetch_count: Math.max(0, Math.min(40, Number(cfg.stream.prefetch_count) || 0)),
+        prefetch_workers: clamp(cfg.stream.prefetch_workers, 1, 8, 4),
+        idle_prefetch: cfg.stream.idle_prefetch !== false,
+        idle_prefetch_seconds: Math.max(0, Math.min(1800, Number(cfg.stream.idle_prefetch_seconds) || 0)),
+        idle_prefetch_workers: clamp(cfg.stream.idle_prefetch_workers, 1, 4, 2),
+        idle_prefetch_mb: Math.max(0, Math.min(4096, Number(cfg.stream.idle_prefetch_mb) || 0)),
+        smart_egress: cfg.stream.smart_egress !== false,
         strm_referer: (cfg.stream.strm_referer || '').trim(),
         strm_referer_mode: cfg.stream.strm_referer_mode === 'origin' ? 'origin' : 'full',
         strm_user_agent: (cfg.stream.strm_user_agent || '').trim(),
         strm_extra_headers: extra,
-        auto_renew: !!cfg.stream.auto_renew,
-        auto_renew_interval: Math.max(2, Math.min(1440, Number(cfg.stream.auto_renew_interval) || 10)),
-        renew_cooldown: Math.max(1, Math.min(1440, Number(cfg.stream.renew_cooldown) || 30)),
-        browser_refresh: !!cfg.stream.browser_refresh,
-        browser_timeout: Math.max(8, Math.min(120, Number(cfg.stream.browser_timeout) || 30)),
-        prefer_subtitle: !!cfg.stream.prefer_subtitle,
-        prefer_quality: !!cfg.stream.prefer_quality,
-        probe_media: !!cfg.stream.probe_media,
-        probe_timeout: Math.max(5, Math.min(180, Number(cfg.stream.probe_timeout) || 30)),
-        cache_segments: !!cfg.stream.cache_segments,
-        cache_mb: Math.max(0, Math.min(2048, Number(cfg.stream.cache_mb) || 0)),
-        cache_ttl: Math.max(30, Math.min(3600, Number(cfg.stream.cache_ttl) || 300)),
-        disk_cache: !!cfg.stream.disk_cache,
-        disk_cache_mb: Math.max(0, Math.min(102400, Number(cfg.stream.disk_cache_mb) || 0)),
-        prefetch_count: Math.max(0, Math.min(40, Number(cfg.stream.prefetch_count) || 0)),
-        prefetch_workers: Math.max(1, Math.min(8, Number(cfg.stream.prefetch_workers) || 2)),
-        idle_prefetch: cfg.stream.idle_prefetch !== false,
-        idle_prefetch_seconds: Math.max(0, Math.min(1800, Number(cfg.stream.idle_prefetch_seconds) || 0)),
-        idle_prefetch_workers: Math.max(1, Math.min(4, Number(cfg.stream.idle_prefetch_workers) || 2)),
-        idle_prefetch_mb: Math.max(0, Math.min(4096, Number(cfg.stream.idle_prefetch_mb) || 0)),
-        smart_egress: cfg.stream.smart_egress !== false,
+      },
+      scraper: {
+        chrome_debug_port: clamp(cfg.scraper.chrome_debug_port, 1024, 65535, 9222),
       },
     })
-    toast(t('settings.ingestSaved'), 'ok')
+    toast(t('settings.playSaved'), 'ok')
     await load()
   } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
 }
@@ -1249,9 +1275,7 @@ async function saveScraper() {
         timeout: Number(cfg.scraper.timeout) || 20,
         delay_ms: Number(cfg.scraper.delay_ms) || 0,
         workers: Math.max(1, Number(cfg.scraper.workers) || 1),
-        proxy: cfg.scraper.proxy || '',
         overwrite: !!cfg.scraper.overwrite,
-        chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222,
         http_json: hj,
         http_html: hh,
         avwiki: cfg.scraper.avwiki,
@@ -1370,7 +1394,7 @@ async function runTest() {
   testOut.cls = ''
   try {
   const order = providers.available.filter((p) => provOn[p.id]).map((p) => p.id)
-  const override = { scraper: { order, proxy: cfg.scraper.proxy || '', chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222 } }
+  const override = { scraper: { order, chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222 } }
   const aw = cfg.scraper.avwiki || {}
   if (aw.base_url || aw.cookie) override.scraper.avwiki = { ...aw }
   if (cfg.scraper.javbus.base_url || cfg.scraper.javbus.cookie) override.scraper.javbus = { ...cfg.scraper.javbus }
@@ -1551,7 +1575,7 @@ const logoUrl = `${import.meta.env.BASE_URL}logo.svg`
 /* 检查更新 */
 const checkingUpdate = ref(false)
 const updateState = ref('idle') // idle | upToDate | newVersion | error
-const updateInfo = reactive({ latest: '', downloadUrl: '', released: '', notes: '', error: '' })
+const updateInfo = reactive({ latest: '', downloadUrl: '', assetUrl: '', released: '', notes: '', error: '' })
 async function doCheckUpdate() {
   if (checkingUpdate.value) return
   checkingUpdate.value = true
@@ -1560,6 +1584,7 @@ async function doCheckUpdate() {
     const r = await checkUpdate('stable')
     updateInfo.latest = r.latest || appVersion.value
     updateInfo.downloadUrl = r.download_url || ''
+    updateInfo.assetUrl = r.asset_url || ''
     updateInfo.released = r.released || ''
     updateInfo.notes = r.notes || ''
     updateInfo.error = r.error || ''
@@ -1684,12 +1709,218 @@ function renderUrl(site, code) {
 }
 const sitesPreviewCode = ref('ABC-123')
 
+/* ---------------- 通知推送（设置 → 通知） ---------------- */
+const NOTIFY_TYPES = [
+  { key: 'webhook', label: 'settings.notifyTypeWebhook' },
+  { key: 'bark', label: 'settings.notifyTypeBark' },
+  { key: 'ntfy', label: 'settings.notifyTypeNtfy' },
+  { key: 'telegram', label: 'settings.notifyTypeTelegram' },
+  { key: 'wecom', label: 'settings.notifyTypeWecom' },
+  { key: 'feishu', label: 'settings.notifyTypeFeishu' },
+]
+const NOTIFY_EVENTS = [
+  { key: 'subscription_new', label: 'settings.notifyEvSubscription' },
+  { key: 'scan_done', label: 'settings.notifyEvScan' },
+  { key: 'disk_alert', label: 'settings.notifyEvDisk' },
+  { key: 'task_done', label: 'settings.notifyEvTask' },
+]
+const notifyCfg = reactive({ enabled: true, events: {}, channels: [] })
+const newChannelType = ref('webhook')
+const notifySaving = ref(false)
+const notifyTesting = ref(false)
+function typeLabel(k) { const it = NOTIFY_TYPES.find((x) => x.key === k); return it ? t(it.label) : k }
+async function loadNotify() {
+  try {
+    const r = await getNotifyConfig()
+    notifyCfg.enabled = !!r.enabled
+    notifyCfg.events = Object.assign(
+      { subscription_new: true, scan_done: true, disk_alert: true, task_done: false },
+      r.events || {})
+    notifyCfg.channels = (r.channels || []).map((c) => ({ ...c }))
+  } catch (e) { /* 配置加载失败不阻塞设置页 */ }
+}
+function addNotifyChannel() {
+  const ty = newChannelType.value
+  notifyCfg.channels.push({
+    id: 'ch' + Date.now().toString(36), type: ty, name: '', enabled: true,
+    url: '', server: '', key: '', topic: '', token: '', chat_id: '',
+    url_set: false, key_set: false, token_set: false,
+  })
+}
+async function saveNotify() {
+  notifySaving.value = true
+  try {
+    const r = await saveNotifyConfig({
+      enabled: notifyCfg.enabled, events: notifyCfg.events, channels: notifyCfg.channels,
+    })
+    notifyCfg.channels = (r.channels || []).map((c) => ({ ...c }))
+    toast(t('settings.notifySaved'), 'ok')
+  } catch (e) { toast(e.message, 'err') } finally { notifySaving.value = false }
+}
+async function testNotifyChannel(ch) {
+  notifyTesting.value = true
+  try {
+    const r = await apiTestNotify({ channel: ch })
+    if (r && r.ok) toast(t('settings.notifyTestOk'), 'ok')
+    else toast(t('settings.notifyTestFail', { err: (r && r.error) || '' }), 'err')
+  } catch (e) { toast(e.message, 'err') } finally { notifyTesting.value = false }
+}
+async function testNotifyAll() {
+  notifyTesting.value = true
+  try {
+    const r = await apiTestNotify({})
+    if (r && r.ok) toast(t('settings.notifyTestOk'), 'ok')
+    else {
+      const bad = ((r && r.results) || []).filter((x) => !x.ok)
+        .map((x) => (x.name || '') + '：' + (x.error || '')).join('；')
+      toast(t('settings.notifyTestFail', { err: bad || '' }), 'err')
+    }
+  } catch (e) { toast(e.message, 'err') } finally { notifyTesting.value = false }
+}
+
+/* ---------------- 桌面集成（托盘 / 开机自启） ---------------- */
+const desktop = reactive({ tray_supported: false, tray_running: false, autostart_supported: false,
+  autostart: false, self_update: false, log_dir: '' })
+async function loadDesktop() {
+  try { Object.assign(desktop, await getDesktop()) } catch (e) { /* 忽略 */ }
+}
+async function setDesktop(patch) {
+  try {
+    Object.assign(desktop, await apiSetDesktop(patch))
+    toast(t('settings.desktopSaved'), 'ok')
+  } catch (e) { toast(e.message, 'err'); loadDesktop() }
+}
+const quitting = ref(false)
+async function quitService() {
+  if (quitting.value) return
+  const ok = await confirmDialog(t('settings.quitService'), t('settings.quitServiceConfirm'),
+    { danger: true, okText: t('settings.quitService') })
+  if (!ok) return
+  quitting.value = true
+  try {
+    await shutdownServer()
+    toast(t('settings.quitServiceDone'), 'ok')
+  } catch (e) {
+    toast(e.message, 'err')
+    quitting.value = false
+  }
+}
+
+/* ---------------- 日志与诊断（设置 → 关于） ---------------- */
+const LOG_CATS = ['app', 'task', 'error', 'access']
+const logInfo = reactive({ dir: '', total_bytes: 0, file_count: 0, enabled: true, level: 'INFO',
+  keep_days: 14, error_keep_days: 30, access_keep_days: 3, max_total_mb: 200, max_file_mb: 10 })
+const logFiles = ref([])
+const logCat = ref('')
+const logsBusy = ref(false)
+const diagBusy = ref(false)
+const diagRedact = ref(false)
+const logViewer = reactive({ open: false, file: '', text: '', truncated: false, loading: false })
+async function loadLogs() {
+  if (logsBusy.value) return
+  logsBusy.value = true
+  try {
+    const [sum, list] = await Promise.all([
+      getLogSummary(),
+      listLogFiles(logCat.value || ''),
+    ])
+    Object.assign(logInfo, sum)
+    logFiles.value = (list && list.files) || []
+  } catch (e) { /* 忽略：旧后端 / 未登录时不影响设置页其它功能 */ } finally { logsBusy.value = false }
+}
+async function changeLogLevel(level) {
+  try {
+    const r = await setLogLevel(level)
+    logInfo.level = r.level
+    toast(t('settings.logLevelChanged', { level: r.level }), 'ok')
+  } catch (e) { toast(e.message, 'err'); loadLogs() }
+}
+async function openLogFile(f) {
+  logViewer.open = true
+  logViewer.file = f.file
+  logViewer.text = ''
+  logViewer.truncated = false
+  logViewer.loading = true
+  try {
+    const r = await tailLog(f.file, 400)
+    logViewer.text = r.text || ''
+    logViewer.truncated = !!r.truncated
+  } catch (e) {
+    logViewer.text = t('settings.logReadFail', { err: e.message })
+  } finally {
+    logViewer.loading = false
+  }
+}
+function downloadLog(file) {
+  window.open(logDownloadUrl(file), '_blank')
+}
+function exportDiagnostics() {
+  if (diagBusy.value) return
+  diagBusy.value = true
+  try {
+    const a = document.createElement('a')
+    a.href = diagnosticsUrl({ redactPaths: diagRedact.value })
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    toast(t('settings.logExportStarted'), 'ok')
+  } finally {
+    setTimeout(() => { diagBusy.value = false; loadLogs() }, 1500)
+  }
+}
+async function clearAllLogs() {
+  const ok = await confirmDialog(t('settings.logClear'), t('settings.logClearConfirm'),
+    { danger: true, okText: t('settings.logClear') })
+  if (!ok) return
+  try {
+    await clearLogs()
+    toast(t('settings.logClearDone'), 'ok')
+    loadLogs()
+  } catch (e) { toast(e.message, 'err') }
+}
+async function openLogsDir() {
+  try { await openLogDir() } catch (e) { toast(e.message, 'err') }
+}
+
+/* ---------------- 应用内更新（打包版 exe） ---------------- */
+const updating = ref(false)
+const updatePct = ref(0)
+const updateMsg = ref('')
+let updateTimer = null
+async function startUpdate() {
+  if (updating.value) return
+  const ok = await confirmDialog(t('settings.updateNow'), t('settings.updateNowDesc'),
+    { okText: t('settings.updateNow') })
+  if (!ok) return
+  updating.value = true; updatePct.value = 0; updateMsg.value = ''
+  try {
+    await applyUpdate()
+    if (updateTimer) clearInterval(updateTimer)
+    updateTimer = setInterval(async () => {
+      try {
+        const s = await applyUpdateStatus()
+        updatePct.value = s.percent || 0
+        updateMsg.value = s.message || ''
+        if (!s.running) {
+          clearInterval(updateTimer); updateTimer = null
+          if (s.error) { updating.value = false; toast(t('settings.updateFailed') + '：' + s.error, 'err') }
+        }
+      } catch (e) { /* 进程可能正在重启，忽略 */ }
+    }, 1000)
+  } catch (e) { updating.value = false; toast(e.message, 'err') }
+}
+
 onMounted(async () => {
   await load()
   await loadServerInfo()
   loadPlugins()
   loadTrusted()
+  loadNotify()
+  loadDesktop()
+  loadLogs()
 })
+watch(tab, (v) => { if (v === 'about') loadLogs() })
 </script>
 
 <template>
@@ -1867,38 +2098,41 @@ onMounted(async () => {
           </div>
         </div>
 
+        <!-- 目录监控：下载目录一有新文件就自动增量扫描（下载完自动入库） -->
         <div class="panel">
-          <div class="panel-head">{{ $t('settings.playTitle') }}</div>
+          <div class="panel-head">{{ $t('settings.watchTitle') }} <span class="sub">{{ $t('settings.watchSub') }}</span></div>
           <div class="panel-body">
             <div class="field">
               <label class="toggle">
-                <input type="checkbox" v-model="cfg.stream.auto_remux" @change="saveLibrary" /><span class="track"></span>
+                <input type="checkbox" v-model="cfg.library.watch_enabled" @change="saveLibrary" /><span class="track"></span>
               </label>
-              <span>{{ $t('settings.playAutoRemux') }}</span>
-              <span class="hint">{{ $t('settings.playAutoRemuxHint') }}</span>
+              <span>{{ $t('settings.watchEnabled') }}</span>
+              <span class="hint">{{ $t('settings.watchEnabledHint') }}</span>
             </div>
-            <div class="field">
-              <label class="toggle">
-                <input type="checkbox" v-model="cfg.stream.strm_proxy" @change="saveLibrary" /><span class="track"></span>
-              </label>
-              <span>{{ $t('settings.playStrmProxy') }}</span>
-              <span class="hint">{{ $t('settings.playStrmProxyHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle">
-                <input type="checkbox" v-model="cfg.stream.hls_direct" @change="saveLibrary" /><span class="track"></span>
-              </label>
-              <span>{{ $t('settings.playHlsDirect') }}</span>
-              <span class="hint">{{ $t('settings.playHlsDirectHint') }}</span>
-            </div>
-            <div class="field-row">
-              <label>{{ $t('settings.playCache') }}</label>
-              <div class="hstack">
-                <span class="muted">{{ cacheMb }} MB</span>
-                <button class="btn tiny" :disabled="clearingCache" @click="clearCacheNow">{{ $t('settings.playClear') }}</button>
+            <template v-if="cfg.library.watch_enabled">
+              <div class="field">
+                <label>{{ $t('settings.watchDirs') }}</label>
+                <textarea v-model="watchDirsText" rows="3" :placeholder="$t('settings.watchDirsPh')"></textarea>
+                <span class="hint">{{ $t('settings.watchDirsHint') }}</span>
               </div>
-              <span class="hint">{{ $t('settings.playCacheHint') }}</span>
-            </div>
+              <div class="field-row">
+                <label>{{ $t('settings.watchInterval') }}</label>
+                <div class="hstack">
+                  <input type="number" v-model="cfg.library.watch_interval_sec" min="3" style="width:120px" @change="saveLibrary" />
+                  <span class="muted">{{ $t('settings.seconds') }}</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="toggle">
+                  <input type="checkbox" v-model="cfg.library.watch_auto_scrape" @change="saveLibrary" /><span class="track"></span>
+                </label>
+                <span>{{ $t('settings.watchAutoScrape') }}</span>
+                <span class="hint">{{ $t('settings.watchAutoScrapeHint') }}</span>
+              </div>
+            </template>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveLibrary">{{ $t('common.save') }}</button>
           </div>
         </div>
 
@@ -2072,6 +2306,204 @@ onMounted(async () => {
         </div>
       </template>
 
+      <!-- ============ 网页播放 ============ -->
+      <template v-else-if="tab === 'play'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.playTitle') }} <span class="sub">{{ $t('settings.playPageSub') }}</span></div>
+          <div class="panel-body">
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.auto_remux" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.playAutoRemux') }}</span>
+              <span class="hint">{{ $t('settings.playAutoRemuxHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.hls_direct" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.playHlsDirect') }}</span>
+              <span class="hint">{{ $t('settings.playHlsDirectHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.strm_proxy" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.playStrmProxy') }}</span>
+              <span class="hint">{{ $t('settings.playStrmProxyHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.auto_renew" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.renewAuto') }}</span>
+              <span class="hint">{{ $t('settings.renewHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.probe_media" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.probeMedia') }}</span>
+              <span class="hint">{{ $t('settings.probeMediaHint') }}</span>
+            </div>
+            <div class="field col">
+              <div class="sub-title">{{ $t('settings.preferTitle') }}</div>
+              <p class="muted">{{ $t('settings.preferHint') }}</p>
+            </div>
+            <div class="field">
+              <label class="toggle"><input type="checkbox" v-model="cfg.stream.prefer_subtitle" /><span class="track"></span></label>
+              <span>{{ $t('settings.preferSubtitle') }}</span>
+              <span class="hint">{{ $t('settings.preferSubtitleHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle"><input type="checkbox" v-model="cfg.stream.prefer_quality" /><span class="track"></span></label>
+              <span>{{ $t('settings.preferQuality') }}</span>
+              <span class="hint">{{ $t('settings.preferQualityHint') }}</span>
+            </div>
+            <div class="field col">
+              <p class="muted">{{ $t('settings.playProxyNote') }}</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.playCacheTitle') }}</div>
+          <div class="panel-body">
+            <div class="field">
+              <label class="toggle"><input type="checkbox" v-model="cfg.stream.disk_cache" /><span class="track"></span></label>
+              <span>{{ $t('settings.diskCache') }}</span>
+              <span class="hint">{{ $t('settings.diskCacheHint') }}</span>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.diskCacheMb') }}</label>
+              <div class="hstack" style="gap:10px">
+                <input class="inp" type="number" min="0" max="102400" v-model.number="cfg.stream.disk_cache_mb" style="max-width:120px" />
+                <span v-if="diskUsedMb !== null" class="muted">{{ $t('settings.diskCacheUsed', { used: diskUsedMb }) }}</span>
+                <button class="btn tiny" :disabled="clearingDisk" @click="clearDiskCache">{{ $t('settings.diskClear') }}</button>
+              </div>
+              <span class="hint">{{ $t('settings.diskCacheMbHint') }}</span>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.playCache') }}</label>
+              <div class="hstack">
+                <span class="muted">{{ cacheMb }} MB</span>
+                <button class="btn tiny" :disabled="clearingCache" @click="clearCacheNow">{{ $t('settings.playClear') }}</button>
+              </div>
+              <span class="hint">{{ $t('settings.playCacheHint') }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <details class="adv">
+            <summary>{{ $t('settings.advOptions') }}</summary>
+            <div class="panel-body" style="padding-top: 8px">
+              <div class="sub-block">
+                <div class="sub-title">{{ $t('settings.renewTitle') }}</div>
+                <p class="muted">{{ $t('settings.renewHint') }}</p>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.renewInterval') }}</label>
+                <input class="inp" type="number" min="2" max="1440" v-model.number="cfg.stream.auto_renew_interval" style="max-width:120px" />
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.renewCooldown') }}</label>
+                <input class="inp" type="number" min="1" max="1440" v-model.number="cfg.stream.renew_cooldown" style="max-width:120px" />
+              </div>
+              <div class="field">
+                <label class="toggle"><input type="checkbox" v-model="cfg.stream.browser_refresh" /><span class="track"></span></label>
+                <span>{{ $t('settings.renewBrowser') }}</span>
+                <span class="hint">{{ $t('settings.renewBrowserHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.renewTimeout') }}</label>
+                <input class="inp" type="number" min="8" max="120" v-model.number="cfg.stream.browser_timeout" style="max-width:120px" />
+              </div>
+              <div class="field">
+                <label>Chrome {{ $t('settings.debugPort') }}</label>
+                <input class="inp" type="number" min="1024" max="65535" v-model.number="cfg.scraper.chrome_debug_port" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.chromePortHint') }}</span>
+              </div>
+              <div class="sub-block">
+                <div class="sub-title">{{ $t('settings.cacheTitle') }}</div>
+                <p class="muted">{{ $t('settings.cacheHint') }}</p>
+              </div>
+              <div class="field">
+                <label class="toggle"><input type="checkbox" v-model="cfg.stream.cache_segments" /><span class="track"></span></label>
+                <span>{{ $t('settings.cacheSegments') }}</span>
+                <span class="hint">{{ $t('settings.cacheSegmentsHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.cacheMb') }}</label>
+                <input class="inp" type="number" min="0" max="2048" v-model.number="cfg.stream.cache_mb" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.cacheMbHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.prefetchCount') }}</label>
+                <input class="inp" type="number" min="0" max="40" v-model.number="cfg.stream.prefetch_count" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.prefetchCountHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.prefetchWorkers') }}</label>
+                <input class="inp" type="number" min="1" max="8" v-model.number="cfg.stream.prefetch_workers" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.prefetchWorkersHint') }}</span>
+              </div>
+              <div class="field">
+                <label class="toggle"><input type="checkbox" v-model="cfg.stream.idle_prefetch" /><span class="track"></span></label>
+                <span>{{ $t('settings.idlePrefetch') }}</span>
+                <span class="hint">{{ $t('settings.idlePrefetchHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.idlePrefetchSeconds') }}</label>
+                <input class="inp" type="number" min="0" max="1800" step="30" v-model.number="cfg.stream.idle_prefetch_seconds" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.idlePrefetchSecondsHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.idlePrefetchWorkers') }}</label>
+                <input class="inp" type="number" min="1" max="4" v-model.number="cfg.stream.idle_prefetch_workers" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.idlePrefetchWorkersHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.idlePrefetchMb') }}</label>
+                <input class="inp" type="number" min="0" max="4096" v-model.number="cfg.stream.idle_prefetch_mb" style="max-width:120px" />
+                <span class="hint">{{ $t('settings.idlePrefetchMbHint') }}</span>
+              </div>
+              <div class="field">
+                <label class="toggle"><input type="checkbox" v-model="cfg.stream.smart_egress" /><span class="track"></span></label>
+                <span>{{ $t('settings.smartEgress') }}</span>
+                <span class="hint">{{ $t('settings.smartEgressHint') }}</span>
+              </div>
+              <div class="field col">
+                <label>{{ $t('settings.ingestReferer') }}</label>
+                <input class="inp" v-model="cfg.stream.strm_referer" placeholder="https://example.com/en/v/..." />
+                <span class="hint">{{ $t('settings.ingestRefererHint') }}</span>
+              </div>
+              <div class="field">
+                <label>{{ $t('settings.ingestRefererMode') }}</label>
+                <select class="inp" v-model="cfg.stream.strm_referer_mode" style="max-width:240px">
+                  <option value="full">{{ $t('settings.ingestRefererModeFull') }}</option>
+                  <option value="origin">{{ $t('settings.ingestRefererModeOrigin') }}</option>
+                </select>
+              </div>
+              <div class="field col">
+                <label>{{ $t('settings.ingestUA') }}</label>
+                <input class="inp" v-model="cfg.stream.strm_user_agent" />
+                <span class="hint">{{ $t('settings.ingestUAHint') }}</span>
+              </div>
+              <div class="field col">
+                <label>{{ $t('settings.ingestExtraHeaders') }}</label>
+                <textarea class="inp mono" rows="3" v-model="extraHeadersText" spellcheck="false"></textarea>
+                <span class="hint">{{ $t('settings.ingestExtraHeadersHint') }}</span>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="hstack" style="margin-bottom: var(--sp-4)">
+          <button class="btn primary" :disabled="saving" @click="savePlayback">{{ $t('common.save') }}</button>
+        </div>
+      </template>
+
       <!-- ============ 刮削 ============ -->
       <template v-else-if="tab === 'scraper'">
         <div class="panel">
@@ -2124,10 +2556,6 @@ onMounted(async () => {
               <label>{{ $t('settings.workers') }}</label>
               <div class="hstack"><input type="number" min="1" max="16" v-model="cfg.scraper.workers" style="width:100px" /><span class="muted">{{ $t('settings.workersSub') }}</span></div>
             </div>
-            <div class="field-row">
-              <label>{{ $t('settings.proxy') }}</label>
-              <span class="hint">{{ $t('settings.proxyGlobalHint') }}</span>
-            </div>
             <div class="field-row checkbox">
               <label>{{ $t('settings.overwrite') }}</label>
               <label class="toggle"><input type="checkbox" v-model="cfg.scraper.overwrite" /><span class="track"></span></label>
@@ -2142,7 +2570,6 @@ onMounted(async () => {
               <b>AV-Wiki</b>
               <div class="field"><label>Base URL</label><input v-model="cfg.scraper.avwiki.base_url" placeholder="https://av-wiki.net" /></div>
               <div class="field"><label>Cookie</label><input v-model="cfg.scraper.avwiki.cookie" :placeholder="$t('settings.cookieLoader')" /></div>
-              <div class="field"><label>Chrome {{ $t('settings.debugPort') }}</label><input v-model="cfg.scraper.chrome_debug_port" type="number" style="width:120px" /><span class="muted">{{ $t('settings.chromePortHint') }}</span></div>
             </div>
             <div class="site">
               <b>JavBus</b>
@@ -2518,7 +2945,8 @@ onMounted(async () => {
         </div>
 
         <div class="panel">
-          <div class="panel-head">{{ $t('settings.subPerfTitle') }}</div>
+          <details class="adv">
+          <summary class="panel-head">{{ $t('settings.subPerfTitle') }} <span class="sub">{{ $t('settings.advOptions') }}</span></summary>
           <div class="panel-body">
             <div class="field-row">
               <label>{{ $t('settings.subTimeout') }}</label>
@@ -2541,6 +2969,7 @@ onMounted(async () => {
               <div class="hstack"><input type="number" min="0" max="86400" v-model="cfg.subtitles.cache_ttl" style="width:100px" /><span class="muted">{{ $t('settings.subCacheTtlSub') }}</span></div>
             </div>
           </div>
+          </details>
           <div class="panel-foot">
             <button class="btn primary" :disabled="saving" @click="saveSubtitles">{{ $t('settings.subSave') }}</button>
           </div>
@@ -2647,7 +3076,7 @@ onMounted(async () => {
           <div class="panel-body">
             <div class="field-row">
               <label>{{ $t('settings.netProxy') }}</label>
-              <input class="inp" v-model="cfg.network.proxy" placeholder="http://127.0.0.1:7890" @change="saveLibrary" style="max-width:320px" />
+              <input class="inp" v-model="cfg.network.proxy" placeholder="http://127.0.0.1:7890" @change="saveNetwork" style="max-width:320px" />
               <span class="hint">{{ $t('settings.netProxyHint') }}</span>
             </div>
           </div>
@@ -2735,6 +3164,138 @@ onMounted(async () => {
               <span>{{ $t('settings.aiFab') }}</span>
               <span class="hint">{{ $t('settings.aiFabHint') }}</span>
             </div>
+          </div>
+        </div>
+
+        <!-- 桌面集成：托盘（固定启用）/ 开机自启 / 退出服务（仅 Windows 打包版显示） -->
+        <div class="panel" v-if="desktop.tray_supported || desktop.autostart_supported">
+          <div class="panel-head">{{ $t('settings.desktopTitle') }}</div>
+          <div class="panel-body">
+            <div class="field" v-if="desktop.tray_supported">
+              <span>{{ $t('settings.trayEnabled') }}</span>
+              <span class="hint">{{ $t('settings.trayHint') }}</span>
+            </div>
+            <div class="field" v-if="desktop.autostart_supported">
+              <label class="toggle">
+                <input type="checkbox" :checked="desktop.autostart" @change="setDesktop({ autostart: $event.target.checked })" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.autoStart') }}</span>
+              <span class="hint">{{ $t('settings.autoStartHint') }}</span>
+            </div>
+            <div class="field" v-if="desktop.tray_supported">
+              <div class="hstack">
+                <button class="btn tiny danger" :disabled="quitting" @click="quitService">{{ $t('settings.quitService') }}</button>
+              </div>
+              <span class="hint">{{ $t('settings.quitServiceHint') }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 通知推送 ============ -->
+      <template v-else-if="tab === 'notify'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.notifyTitle') }} <span class="sub">{{ $t('settings.notifySub') }}</span></div>
+          <div class="panel-body">
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="notifyCfg.enabled" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.notifyEnabled') }}</span>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.notifyEvents') }}</label>
+              <div class="notify-events">
+                <label v-for="ev in NOTIFY_EVENTS" :key="ev.key" class="chk">
+                  <input type="checkbox" v-model="notifyCfg.events[ev.key]" />
+                  <span>{{ $t(ev.label) }}</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.notifyChannels') }}
+            <div class="spacer"></div>
+            <select v-model="newChannelType" class="sel" style="width:180px">
+              <option v-for="ty in NOTIFY_TYPES" :key="ty.key" :value="ty.key">{{ $t(ty.label) }}</option>
+            </select>
+            <button class="btn tiny primary" @click="addNotifyChannel">{{ $t('settings.notifyAdd') }}</button>
+          </div>
+          <div class="panel-body">
+            <p v-if="!notifyCfg.channels.length" class="muted sm">{{ $t('settings.notifyNoChannels') }}</p>
+            <div v-for="(ch, idx) in notifyCfg.channels" :key="ch.id || idx" class="notify-ch">
+              <div class="notify-ch-head">
+                <label class="toggle">
+                  <input type="checkbox" v-model="ch.enabled" /><span class="track"></span>
+                </label>
+                <b>{{ typeLabel(ch.type) }}</b>
+                <input class="inp" v-model="ch.name" :placeholder="$t('settings.notifyNamePh')" style="max-width:200px" />
+                <div class="spacer"></div>
+                <button class="btn tiny" :disabled="notifyTesting" @click="testNotifyChannel(ch)">{{ $t('settings.notifyTest') }}</button>
+                <button class="btn tiny ghost" @click="notifyCfg.channels.splice(idx, 1)">{{ $t('settings.notifyRemove') }}</button>
+              </div>
+              <div class="notify-fields">
+                <template v-if="ch.type === 'webhook'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldWebhookUrl') }}</label>
+                    <input class="inp" v-model="ch.url" :placeholder="ch.url_set ? $t('settings.notifySecretSet') : 'https://…'" />
+                  </div>
+                </template>
+                <template v-else-if="ch.type === 'bark'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldBarkServer') }}</label>
+                    <input class="inp" v-model="ch.server" placeholder="https://api.day.app" />
+                  </div>
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldBarkKey') }}</label>
+                    <input class="inp" v-model="ch.key" :placeholder="ch.key_set ? $t('settings.notifySecretSet') : ''" />
+                  </div>
+                </template>
+                <template v-else-if="ch.type === 'ntfy'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldNtfyServer') }}</label>
+                    <input class="inp" v-model="ch.server" placeholder="https://ntfy.sh" />
+                  </div>
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldNtfyTopic') }}</label>
+                    <input class="inp" v-model="ch.topic" placeholder="avm" />
+                  </div>
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldNtfyToken') }}</label>
+                    <input class="inp" v-model="ch.token" :placeholder="ch.token_set ? $t('settings.notifySecretSet') : ''" />
+                  </div>
+                </template>
+                <template v-else-if="ch.type === 'telegram'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldTgToken') }}</label>
+                    <input class="inp" v-model="ch.token" :placeholder="ch.token_set ? $t('settings.notifySecretSet') : '123456:ABC…'" />
+                  </div>
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldTgChat') }}</label>
+                    <input class="inp" v-model="ch.chat_id" placeholder="-1001234567890" />
+                  </div>
+                </template>
+                <template v-else-if="ch.type === 'wecom'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldWecomUrl') }}</label>
+                    <input class="inp" v-model="ch.url" :placeholder="ch.url_set ? $t('settings.notifySecretSet') : 'https://qyapi.weixin.qq.com/…'" />
+                  </div>
+                </template>
+                <template v-else-if="ch.type === 'feishu'">
+                  <div class="field-row">
+                    <label>{{ $t('settings.notifyFieldFeishuUrl') }}</label>
+                    <input class="inp" v-model="ch.url" :placeholder="ch.url_set ? $t('settings.notifySecretSet') : 'https://open.feishu.cn/…'" />
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn" :disabled="notifyTesting" @click="testNotifyAll">{{ $t('settings.notifyTestAll') }}</button>
+            <button class="btn primary" :disabled="notifySaving" @click="saveNotify">{{ $t('common.save') }}</button>
           </div>
         </div>
       </template>
@@ -3049,140 +3610,14 @@ onMounted(async () => {
               <label>{{ $t('settings.ingestTtl') }}</label>
               <input class="inp" type="number" min="1" max="168" v-model.number="cfg.ingest.stale_ttl_hours" style="max-width:120px" />
             </div>
-            <div class="sub-block">
-              <div class="sub-title">{{ $t('settings.renewTitle') }}</div>
-              <p class="muted">{{ $t('settings.renewHint') }}</p>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.auto_renew" /><span class="track"></span></label>
-              <span>{{ $t('settings.renewAuto') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.renewInterval') }}</label>
-              <input class="inp" type="number" min="2" max="1440" v-model.number="cfg.stream.auto_renew_interval" style="max-width:120px" />
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.renewCooldown') }}</label>
-              <input class="inp" type="number" min="1" max="1440" v-model.number="cfg.stream.renew_cooldown" style="max-width:120px" />
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.browser_refresh" /><span class="track"></span></label>
-              <span>{{ $t('settings.renewBrowser') }}</span>
-              <span class="hint">{{ $t('settings.renewBrowserHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.renewTimeout') }}</label>
-              <input class="inp" type="number" min="8" max="120" v-model.number="cfg.stream.browser_timeout" style="max-width:120px" />
-            </div>
-            <div class="field col">
-              <div class="sub-title">{{ $t('settings.preferTitle') }}</div>
-              <p class="muted">{{ $t('settings.preferHint') }}</p>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.prefer_subtitle" /><span class="track"></span></label>
-              <span>{{ $t('settings.preferSubtitle') }}</span>
-              <span class="hint">{{ $t('settings.preferSubtitleHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.prefer_quality" /><span class="track"></span></label>
-              <span>{{ $t('settings.preferQuality') }}</span>
-              <span class="hint">{{ $t('settings.preferQualityHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.probe_media" /><span class="track"></span></label>
-              <span>{{ $t('settings.probeMedia') }}</span>
-              <span class="hint">{{ $t('settings.probeMediaHint') }}</span>
-            </div>
-            <div class="field col">
-              <div class="sub-title">{{ $t('settings.cacheTitle') }}</div>
-              <p class="muted">{{ $t('settings.cacheHint') }}</p>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.cache_segments" /><span class="track"></span></label>
-              <span>{{ $t('settings.cacheSegments') }}</span>
-              <span class="hint">{{ $t('settings.cacheSegmentsHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.cacheMb') }}</label>
-              <input class="inp" type="number" min="0" max="2048" v-model.number="cfg.stream.cache_mb" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.cacheMbHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.disk_cache" /><span class="track"></span></label>
-              <span>{{ $t('settings.diskCache') }}</span>
-              <span class="hint">{{ $t('settings.diskCacheHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.diskCacheMb') }}</label>
-              <div class="hstack" style="gap:10px">
-                <input class="inp" type="number" min="0" max="102400" v-model.number="cfg.stream.disk_cache_mb" style="max-width:120px" />
-                <span v-if="diskUsedMb !== null" class="muted">{{ $t('settings.diskCacheUsed', { used: diskUsedMb }) }}</span>
-                <button class="btn tiny" :disabled="clearingDisk" @click="clearDiskCache">{{ $t('settings.diskClear') }}</button>
+            <details class="adv">
+              <summary>{{ $t('settings.advOptions') }}</summary>
+              <div class="field col" style="margin-top: 8px">
+                <label>{{ $t('settings.ingestCors') }}</label>
+                <input class="inp" v-model="corsText" placeholder="https://example.com, http://127.0.0.1:5173" />
+                <span class="hint">{{ $t('settings.ingestCorsHint') }}</span>
               </div>
-              <span class="hint">{{ $t('settings.diskCacheMbHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.prefetchCount') }}</label>
-              <input class="inp" type="number" min="0" max="40" v-model.number="cfg.stream.prefetch_count" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.prefetchCountHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.smart_egress" /><span class="track"></span></label>
-              <span>{{ $t('settings.smartEgress') }}</span>
-              <span class="hint">{{ $t('settings.smartEgressHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.prefetchWorkers') }}</label>
-              <input class="inp" type="number" min="1" max="8" v-model.number="cfg.stream.prefetch_workers" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.prefetchWorkersHint') }}</span>
-            </div>
-            <div class="field">
-              <label class="toggle"><input type="checkbox" v-model="cfg.stream.idle_prefetch" /><span class="track"></span></label>
-              <span>{{ $t('settings.idlePrefetch') }}</span>
-              <span class="hint">{{ $t('settings.idlePrefetchHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.idlePrefetchSeconds') }}</label>
-              <input class="inp" type="number" min="0" max="1800" step="30" v-model.number="cfg.stream.idle_prefetch_seconds" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.idlePrefetchSecondsHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.idlePrefetchWorkers') }}</label>
-              <input class="inp" type="number" min="1" max="4" v-model.number="cfg.stream.idle_prefetch_workers" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.idlePrefetchWorkersHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.idlePrefetchMb') }}</label>
-              <input class="inp" type="number" min="0" max="4096" v-model.number="cfg.stream.idle_prefetch_mb" style="max-width:120px" />
-              <span class="hint">{{ $t('settings.idlePrefetchMbHint') }}</span>
-            </div>
-            <div class="field col">
-              <label>{{ $t('settings.ingestCors') }}</label>
-              <input class="inp" v-model="corsText" placeholder="https://example.com, http://127.0.0.1:5173" />
-              <span class="hint">{{ $t('settings.ingestCorsHint') }}</span>
-            </div>
-            <div class="field col">
-              <label>{{ $t('settings.ingestReferer') }}</label>
-              <input class="inp" v-model="cfg.stream.strm_referer" placeholder="https://example.com/en/v/..." />
-              <span class="hint">{{ $t('settings.ingestRefererHint') }}</span>
-            </div>
-            <div class="field">
-              <label>{{ $t('settings.ingestRefererMode') }}</label>
-              <select class="inp" v-model="cfg.stream.strm_referer_mode" style="max-width:240px">
-                <option value="full">{{ $t('settings.ingestRefererModeFull') }}</option>
-                <option value="origin">{{ $t('settings.ingestRefererModeOrigin') }}</option>
-              </select>
-            </div>
-            <div class="field col">
-              <label>{{ $t('settings.ingestUA') }}</label>
-              <input class="inp" v-model="cfg.stream.strm_user_agent" />
-              <span class="hint">{{ $t('settings.ingestUAHint') }}</span>
-            </div>
-            <div class="field col">
-              <label>{{ $t('settings.ingestExtraHeaders') }}</label>
-              <textarea class="inp mono" rows="3" v-model="extraHeadersText" spellcheck="false"></textarea>
-              <span class="hint">{{ $t('settings.ingestExtraHeadersHint') }}</span>
-            </div>
+            </details>
             <div class="hstack">
               <button class="btn tiny primary" :disabled="saving" @click="saveIngest">{{ $t('common.save') }}</button>
             </div>
@@ -3242,11 +3677,58 @@ onMounted(async () => {
           <div v-else-if="updateState === 'newVersion'" class="about-update warn">
             <span>{{ $t('settings.newVersion') }}：v{{ updateInfo.latest }}<template v-if="updateInfo.released">（{{ updateInfo.released }}）</template></span>
             <a class="btn tiny primary" :href="updateInfo.downloadUrl || releaseUrl" target="_blank" rel="noopener">{{ $t('settings.download') }}</a>
+            <button v-if="desktop.self_update && updateInfo.assetUrl" class="btn tiny primary" :disabled="updating" @click="startUpdate">
+              {{ updating ? ((updatePct || 0) + '% ' + (updateMsg || $t('settings.updating'))) : $t('settings.updateNow') }}
+            </button>
             <p v-if="updateInfo.notes" class="about-notes">{{ updateInfo.notes }}</p>
           </div>
           <div v-else-if="updateState === 'error'" class="about-update err">
             <span>{{ $t('settings.updateFailed') }}</span>
             <a class="btn tiny" :href="releaseUrl" target="_blank" rel="noopener">{{ $t('settings.goRelease') }}</a>
+          </div>
+        </div>
+
+        <!-- 次：日志与诊断 -->
+        <div class="panel log-panel">
+          <div class="panel-head">
+            {{ $t('settings.logsTitle') }}
+            <span class="sub mono log-dir" :title="logInfo.dir">{{ logInfo.dir }}</span>
+          </div>
+          <div class="panel-body">
+            <div class="log-meta muted">
+              {{ $t('settings.logsUsage', {
+                size: fmtSize(logInfo.total_bytes), days: logInfo.keep_days,
+                errorDays: logInfo.error_keep_days, accessDays: logInfo.access_keep_days,
+                max: logInfo.max_total_mb,
+              }) }}
+            </div>
+            <div class="field">
+              <div class="hstack log-actions">
+                <select class="inp log-level" :value="logInfo.level" @change="changeLogLevel($event.target.value)">
+                  <option value="INFO">{{ $t('settings.logLevelInfo') }}</option>
+                  <option value="DEBUG">{{ $t('settings.logLevelDebug') }}</option>
+                </select>
+                <button class="btn tiny" :disabled="logsBusy" @click="loadLogs">{{ $t('settings.logRefresh') }}</button>
+                <button class="btn tiny primary" :disabled="diagBusy" @click="exportDiagnostics">{{ diagBusy ? $t('settings.logExporting') : $t('settings.logExport') }}</button>
+                <button v-if="desktop.tray_supported" class="btn tiny ghost" @click="openLogsDir">{{ $t('settings.logOpenDir') }}</button>
+                <button class="btn tiny danger" @click="clearAllLogs">{{ $t('settings.logClear') }}</button>
+              </div>
+              <label class="log-chk"><input type="checkbox" v-model="diagRedact" />{{ $t('settings.logRedactPaths') }}</label>
+              <span class="hint">{{ $t('settings.logHint') }}</span>
+            </div>
+            <div class="log-cats">
+              <button class="btn tiny" :class="logCat === '' ? 'primary' : 'ghost'" @click="logCat = ''; loadLogs()">{{ $t('settings.logCatAll') }}</button>
+              <button v-for="c in LOG_CATS" :key="c" class="btn tiny" :class="logCat === c ? 'primary' : 'ghost'" @click="logCat = c; loadLogs()">{{ $t('settings.logCat_' + c) }}</button>
+            </div>
+            <ul class="log-list">
+              <li v-for="f in logFiles" :key="f.file" @click="openLogFile(f)">
+                <span class="log-cat" :class="'cat-' + f.category">{{ $t('settings.logCat_' + f.category) }}</span>
+                <span class="mono ellipsis">{{ f.name }}</span>
+                <span class="muted log-size">{{ fmtSize(f.size) }}</span>
+                <span class="muted log-time">{{ fmtDateTime(f.mtime) }}</span>
+              </li>
+              <li v-if="!logFiles.length" class="muted nohover">{{ $t('settings.logEmpty') }}</li>
+            </ul>
           </div>
         </div>
 
@@ -3310,6 +3792,25 @@ onMounted(async () => {
           <div class="modal-foot">
             <button class="btn" @click="browser.open = false">{{ $t('common.cancel') }}</button>
             <button class="btn primary" :disabled="!browser.path" @click="pickDir">{{ $t('settings.chooseCurrentDir') }}</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+    <!-- 日志查看器 -->
+    <Teleport to="body">
+      <div v-if="logViewer.open" class="modal-mask" @click.self="logViewer.open = false">
+        <div class="modal log-modal">
+          <div class="modal-head">
+            {{ $t('settings.logViewerTitle') }}
+            <span class="mono log-viewer-file">{{ logViewer.file }}</span>
+          </div>
+          <div class="modal-body">
+            <pre class="log-pre">{{ logViewer.loading ? $t('settings.logLoading') : (logViewer.text || $t('settings.logEmpty')) }}</pre>
+            <span v-if="logViewer.truncated" class="hint">{{ $t('settings.logTruncated') }}</span>
+          </div>
+          <div class="modal-foot">
+            <button class="btn tiny" @click="downloadLog(logViewer.file)">{{ $t('settings.logDownload') }}</button>
+            <button class="btn" @click="logViewer.open = false">{{ $t('settings.logClose') }}</button>
           </div>
         </div>
       </div>
@@ -3598,4 +4099,34 @@ kbd {
 .preview-box { padding: var(--sp-3); border: 1px dashed var(--c-line); border-radius: var(--r-md); background: var(--c-surface); }
 .preview-title { font-size: var(--fs-sm); color: var(--c-text-2); margin-bottom: 6px; }
 .preview-link { color: var(--c-primary); word-break: break-all; font-size: var(--fs-sm); }
+
+/* 通知渠道编辑 */
+.notify-events { display: flex; flex-wrap: wrap; gap: 10px 18px; }
+.notify-events .chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--c-text-2); cursor: pointer; }
+.notify-ch { border: 1px solid var(--c-line); border-radius: var(--r-md); padding: var(--sp-3); margin-bottom: var(--sp-3); background: var(--c-surface-2); display: flex; flex-direction: column; gap: var(--sp-2); }
+.notify-ch-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.notify-ch-head b { font-size: var(--fs-sm); color: var(--c-text); }
+.notify-fields { display: flex; flex-direction: column; gap: 6px; }
+.notify-fields .field-row { display: flex; align-items: center; gap: 10px; }
+.notify-fields .field-row > label { width: 150px; flex: none; font-size: var(--fs-xs); color: var(--c-text-3); }
+.notify-fields .inp { flex: 1; min-width: 0; }
+
+/* 日志与诊断 */
+.log-dir { font-size: 11px; font-weight: 400; color: var(--c-text-3); margin-left: 6px; word-break: break-all; }
+.log-meta { font-size: var(--fs-sm); }
+.log-actions { flex-wrap: wrap; align-items: center; }
+.log-level { width: auto; padding: 4px 8px; font-size: var(--fs-xs); }
+.log-chk { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--c-text-2); cursor: pointer; }
+.log-cats { display: flex; flex-wrap: wrap; gap: 6px; }
+.log-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--c-line); border-radius: var(--r-md); overflow: hidden; max-height: 280px; overflow-y: auto; }
+.log-list li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; font-size: var(--fs-sm); cursor: pointer; border-bottom: 1px solid var(--c-line); }
+.log-list li:last-child { border-bottom: 0; }
+.log-list li:hover { background: var(--c-surface-2); }
+.log-list li.nohover { cursor: default; }
+.log-cat { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--c-surface-2); color: var(--c-text-2); }
+.log-cat.cat-error { color: var(--c-err); }
+.log-size, .log-time { flex: none; font-size: var(--fs-xs); white-space: nowrap; }
+.log-modal { width: min(920px, 94vw); }
+.log-viewer-file { font-size: var(--fs-xs); font-weight: 400; color: var(--c-text-3); margin-left: 6px; word-break: break-all; }
+.log-pre { margin: 0; padding: 10px; max-height: 56vh; overflow: auto; background: var(--c-bg-input, var(--c-surface-2)); border: 1px solid var(--c-line); border-radius: var(--r-md); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
 </style>

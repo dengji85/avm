@@ -47,7 +47,6 @@ def _sub_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "timeout": 15,               # 单次 HTTP 超时
         "delay_ms": 800,             # 每个源的请求间隔
         "max_candidates": 24,
-        "proxy": "",
         "user_agent": common.DEFAULT_UA,
         # 并行与限时：源再多也只等这么久
         "search_timeout": 12,
@@ -69,9 +68,6 @@ def _sub_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
     for k, v in defaults.items():
         s.setdefault(k, v)
-    # 字幕源没有单独配代理时沿用刮削代理，避免用户配了两遍
-    if not s["proxy"]:
-        s["proxy"] = (cfg.get("scraper") or {}).get("proxy") or ""
     return s
 
 

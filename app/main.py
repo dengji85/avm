@@ -2,6 +2,8 @@
 """FastAPI 应用装配。"""
 from __future__ import annotations
 
+import os
+import sys
 import time
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import Scope, Receive, Send
@@ -17,6 +19,11 @@ from .config import (WEB_DIR, ensure_dirs, DATA_DIR, CONFIG_PATH, TOKEN_FILE,
                      load_config, ensure_access_token, current_access_token, mask_token,
                      session_cookie_name, IN_CONTAINER)
 from .db import init_db
+from . import logs as _logs
+
+# 分类日志初始化（幂等）：run.py 启动时已调用；uvicorn --reload 的子进程 / 直接导入
+# app.main 的测试场景在这里补上，保证日志不丢。
+_logs.setup()
 
 # 会话 Cookie 名按实例区分：同机多实例（开发 8770 + 容器 8771）互不覆盖
 auth.SESSION_COOKIE = session_cookie_name()
@@ -428,6 +435,8 @@ app.add_middleware(AccessTokenMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 # 最外层：先记下调用方，再交给访问控制 / 业务处理
 app.add_middleware(AiClientContextMiddleware)
+# 访问日志（最外层）：统计完整耗时；高频轮询在 logs.log_access 里折叠，静态资源不记
+app.add_middleware(_logs.AccessLogMiddleware)
 
 app.include_router(router)
 app.include_router(auth_router)
@@ -509,6 +518,34 @@ def _startup() -> None:
     _start_auto_scan()
     _start_auto_renew()
     _start_subscription_scan()
+    # 目录监控：下载目录一有新文件就自动增量扫描（library.watch_enabled 控制）
+    try:
+        from . import watch
+        watch.start()
+    except Exception:
+        pass
+    # 启动时清理过期回收站文件（保留天数 library.trash_keep_days）
+    try:
+        from . import trash
+        from .db import db as _db_ctx
+        with _db_ctx() as _conn:
+            trash.purge_expired(_conn, load_config())
+    except Exception:
+        pass
+    # 清理上次应用内更新留下的旧 exe（Windows 运行中的 exe 只能先改名再替换）
+    if getattr(sys, "frozen", False):
+        try:
+            old = sys.executable + ".old"
+            if os.path.exists(old):
+                os.remove(old)
+        except Exception:
+            pass
+    # 桌面托盘图标（仅 Windows 打包版启用；源码运行 / 容器自动跳过）
+    try:
+        from . import tray
+        tray.start("http://127.0.0.1:%d/" % int(server.get("port", 8770) or 8770))
+    except Exception:
+        pass
     # 订阅在线资源探测：启动后延迟补一轮（上次没探完 / 新增的发现）
     try:
         from . import subscription_probe_job

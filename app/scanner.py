@@ -12,12 +12,18 @@ from .jobs import SCAN
 from .parser import parse_file
 
 
-def iter_video_files(roots, exts, ignore_suffixes=()):
+def iter_video_files(roots, exts, ignore_suffixes=(), ignore_keywords=(), ignore_dirs=()):
     """用 os.scandir 递归枚举视频文件（比 os.walk 更快，直接拿 entry 信息）。
 
     ignore_suffixes：下载器临时/未完成文件后缀，命中直接跳过，避免半成品入库。
+    ignore_keywords：文件名包含任一关键词（不区分大小写）时跳过（sample / trailer 等）。
+    ignore_dirs：目录名命中时整棵子树跳过（NAS 缩略图目录、系统回收站等）。
+    应用内回收站目录（``.avm_trash``）始终跳过，避免删掉的文件被重新扫回来。
     """
     ignores = tuple(str(s).lower() for s in (ignore_suffixes or ()))
+    kws = tuple(str(s).lower() for s in (ignore_keywords or ()) if str(s).strip())
+    dir_ignores = {str(s).lower() for s in (ignore_dirs or ()) if str(s).strip()}
+    trash_dir = ".avm_trash"
     for root in roots:
         if not os.path.isdir(root):
             continue
@@ -29,10 +35,15 @@ def iter_video_files(roots, exts, ignore_suffixes=()):
                     for entry in it:
                         try:
                             if entry.is_dir(follow_symlinks=False):
+                                low_dir = entry.name.lower()
+                                if low_dir == trash_dir or low_dir in dir_ignores:
+                                    continue
                                 stack.append(entry.path)
                             elif entry.is_file(follow_symlinks=False):
                                 low = entry.name.lower()
                                 if ignores and low.endswith(ignores):
+                                    continue
+                                if kws and any(k in low for k in kws):
                                     continue
                                 ext = Path(entry.name).suffix.lower().lstrip(".")
                                 if ext in exts:
@@ -94,14 +105,18 @@ def quick_scan(progress_cb=None):
     cfg = load_config()
     exts = {e.lower().lstrip(".") for e in video_exts(cfg)}
     roots = roots_to_scan(cfg)
-    ignores = cfg.get("library", {}).get("ignore_suffixes") or []
+    lib = cfg.get("library") or {}
+    ignores = lib.get("ignore_suffixes") or []
+    kws = lib.get("ignore_keywords") or []
+    dir_ignores = lib.get("ignore_dirs") or []
     total = 0
-    for _ in iter_video_files(roots, exts, ignores):
+    for _ in iter_video_files(roots, exts, ignores, kws, dir_ignores):
         total += 1
     return total
 
 
-def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False, auto_cleanup=None):
+def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False, auto_cleanup=None,
+             extra_roots=None):
     """扫描媒体库。
 
     incremental : 跳过 size/mtime 均未变的文件（基于 movie_files 内存索引）
@@ -109,6 +124,8 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
     hash_files  : 是否计算内容指纹（用于去重）。关闭可进一步提速
     auto_cleanup: 扫描结束是否自动清理失效记录（缺文件/空影片/孤儿元数据）。
                   缺省读 config.library.auto_cleanup（默认开启）。
+    extra_roots : 额外扫描的根目录（目录监控触发时把下载目录一并纳入，即使它不在
+                  library.paths 里）。
 
     并发策略：阶段一多线程并行「解析文件名 + 计算内容指纹」（无共享状态、
     无 DB 写）；阶段二由主线程串行 upsert 入库，保证同一番号的不同文件按序
@@ -119,6 +136,10 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
     cfg = load_config()
     exts = {e.lower().lstrip(".") for e in video_exts(cfg)}
     roots = roots_to_scan(cfg)
+    for r in (extra_roots or []):
+        r = str(r or "").strip()
+        if r and os.path.isdir(r) and r not in roots:
+            roots.append(r)
     # 存储根探针（外接盘 / NAS 掉线保护）：盘没挂载时目录读不到，若照常枚举，
     # 该根下所有文件都会「本次没扫到」→ 被标成缺失 → 宽限期后自动清理真删。
     # 因此只有探测为 ok 的根才参与枚举与缺失判定，其余根原样保留。
@@ -154,9 +175,12 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
         conn.close()
 
     to_process, alive, enumerated, skipped = [], set(), 0, 0
-    ignores = cfg.get("library", {}).get("ignore_suffixes") or []
+    lib = cfg.get("library") or {}
+    ignores = lib.get("ignore_suffixes") or []
+    kws = lib.get("ignore_keywords") or []
+    dir_ignores = lib.get("ignore_dirs") or []
     SCAN.update(phase="enumerating", total=0, done=0, current="正在遍历目录…")
-    for path in iter_video_files(usable_roots, exts, ignores):
+    for path in iter_video_files(usable_roots, exts, ignores, kws, dir_ignores):
         try:
             st = os.stat(path)
         except OSError:
@@ -327,6 +351,21 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
         % (added, updated, skipped, local_nfo_hit, sidecar_subs, len(removed),
            cleaned["files"] + cleaned["movies"] + sum(cleaned["orphans"].values()), tail)
     )
+    # 通知出口：扫描有新增 / 有存储盘掉线时推一条（未配置渠道或关闭事件时是空操作）
+    try:
+        from . import notify
+        if added > 0:
+            notify.event(
+                "scan_done", "片匣：媒体库扫描完成",
+                "新增 %d 部 / 更新 %d 部 / 缺失 %d 部" % (added, updated, len(removed)),
+                url="/#/library", key="scan")
+        if down_roots:
+            notify.event(
+                "disk_alert", "片匣：存储位置不可用",
+                "以下目录当前不可用，其下影片未参与缺失判定：\n" + "\n".join(sorted(down_roots)),
+                url="/#/maintenance", key=",".join(sorted(down_roots)))
+    except Exception:  # noqa: BLE001 通知失败不影响扫描结果
+        pass
     result = {"total": enumerated, "added": added, "updated": updated,
               "unchanged": unchanged, "missing": len(removed), "errors": errors,
               "local_nfo": local_nfo_hit, "sidecar_subs": sidecar_subs, "cleaned": cleaned,

@@ -98,6 +98,19 @@ def _run(target_ids: Optional[List[int]] = None, mode: str = "") -> None:
             message += "，归档 %d 条旧记录" % archived
         _set(running=False, finished_at=int(time.time()), archived=archived,
              message=message)
+        # 通知出口：发现新片时推一条（同一小时内多次扫描只推一次）
+        new_n = int(stats.get("new") or 0)
+        if new_n > 0:
+            try:
+                from . import notify
+                notify.event(
+                    "subscription_new",
+                    "片匣：订阅发现 %d 部新片" % new_n,
+                    "扫描 %d 个目标，新增 %d 条，打开订阅页查看。" % (
+                        int(stats.get("targets") or 0), new_n),
+                    url="/#/subscriptions", key=str(int(time.time()) // 3600))
+            except Exception:  # noqa: BLE001 通知失败不影响扫描结果
+                pass
         # 扫完延迟一轮在线资源探测：新片很快就能带上「有在线资源」标记
         try:
             from . import subscription_probe_job

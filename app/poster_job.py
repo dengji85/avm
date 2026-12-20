@@ -146,6 +146,13 @@ def _run(force: bool, upgrade: bool) -> None:
         _set(running=False, finished_at=int(time.time()),
              message="完成：生成 %d，跳过 %d，失败 %d，封面升级 %d"
                      % (generated, skipped, failed, upgraded))
+        try:
+            from . import notify
+            notify.event("task_done", "片匣：批量海报完成",
+                         "生成 %d，跳过 %d，失败 %d，封面升级 %d" % (generated, skipped, failed, upgraded),
+                         url="/#/maintenance")
+        except Exception:  # noqa: BLE001 通知失败不影响任务
+            pass
     except Exception as e:                       # noqa: BLE001 兜底：绝不让任务线程静默死掉
         _set(running=False, finished_at=int(time.time()),
              message="任务异常：%s" % str(e)[:160])

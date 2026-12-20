@@ -21,3 +21,6 @@ Send2Trash>=1.8.0
 # 装 Playwright 后复用本机已装 Chrome / Edge（channel="chrome"），无需再
 # 下载 Chromium；不装也能用，续期会降级为静态抓取 + 提示用插件回写。
 # playwright>=1.45
+
+# Windows 系统托盘图标（打开界面 / 退出）；缺失或非 Windows 时自动跳过。
+pystray>=0.19.5

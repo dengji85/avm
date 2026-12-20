@@ -81,6 +81,8 @@ export const state = reactive({
   // 也更友好。仅接受合法的 'light'，其余（空值/脏数据/旧版本遗留）一律回退深色，
   // 避免存档里残留异常值导致主题“静默失效”。
   theme: saved.theme === 'light' ? 'light' : 'dark',
+  // 防窥模式：只作用于浏览器显示（模糊封面 / 预览 / 标题 / 番号），不改任何数据
+  discreet: saved.discreet === true,
   // 跨页面请求设置页的某个标签（如解锁码提示 → 设置 → 隐私）；消费后置空
   settingsTab: '',
   // 跨页面请求订阅页的分区与目标（女优页「规则」→ 订阅页规则 Tab 并预选该女优）；消费后置空
@@ -143,6 +145,7 @@ export const state = reactive({
 watch(
   () => ({
     theme: state.theme, density: state.density, cardSize: state.cardSize,
+    discreet: state.discreet,
     detailLayout: state.detailLayout,
     sidebarCollapsed: state.sidebarCollapsed, sort: state.sort,
     page_size: state.page_size, multiOp: state.multiOp, lastCollection: state.lastCollection,
@@ -238,7 +241,7 @@ const VALID_VIEWS = ['gallery', 'stats', 'maintenance', 'actress', 'ai',
 // 与 MaintenanceView 的 TABS 一一对应：白名单不全的话，切到未列出的子标签时
 // hash 不会更新，刷新/分享就回不到那一页。
 const VALID_MAINT = ['overview', 'missing', 'storage', 'sources', 'ad', 'subtitle',
-  'failures', 'logs', 'export', 'import']
+  'failures', 'logs', 'export', 'import', 'organize', 'trash']
 
 function parseHash() {
   const raw = (location.hash || '').replace(/^#\/?/, '')
@@ -297,6 +300,23 @@ watch(() => [state.theme, state.density], applyTheme)
 /** 切换深/浅主题：顶栏与发现页共用同一入口，避免两处各写一份 */
 export function toggleTheme() {
   state.theme = state.theme === 'dark' ? 'light' : 'dark'
+}
+
+/* 防窥模式：body.discreet 由全局样式把封面 / 预览 / 标题 / 番号模糊掉。
+   只影响显示，不改任何数据；状态存 localStorage，刷新后保持。 */
+export function applyDiscreet() {
+  try {
+    document.body.classList.toggle('discreet', !!state.discreet)
+    document.documentElement.setAttribute('data-discreet', state.discreet ? '1' : '0')
+  } catch (e) { /* 忽略 */ }
+}
+watch(() => state.discreet, applyDiscreet)
+applyDiscreet()
+
+/** 切换防窥模式，返回切换后的状态（true = 已开启） */
+export function toggleDiscreet() {
+  state.discreet = !state.discreet
+  return state.discreet
 }
 
 /** 搜索跳转：写入关键词、回到第一页、切到影片库。顶栏与发现页共用。 */
