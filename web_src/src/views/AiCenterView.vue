@@ -152,6 +152,7 @@
                   <option value="translate">{{ $t('settings.aiJobsTranslate') }}</option>
                   <option value="plot">{{ $t('settings.aiJobsPlot') }}</option>
                   <option value="tags">{{ $t('settings.aiJobsTags') }}</option>
+                  <option value="meta">{{ $t('settings.aiJobsMeta') }}</option>
                 </select>
               </div>
               <div class="field">
@@ -164,14 +165,14 @@
                 <label>{{ $t('aiCenter.jobLimit') }}</label>
                 <input v-model.number="job.limit" type="number" min="1" max="500" @change="refreshPreview" />
               </div>
-              <template v-if="job.kind === 'translate'">
+              <template v-if="job.kind === 'translate' || job.kind === 'meta'">
                 <div class="field">
                   <label>{{ $t('aiCenter.jobTarget') }}</label>
                   <select v-model="job.target" class="aic-sel" @change="refreshPreview">
                     <option v-for="tg in targets" :key="tg" :value="tg">{{ targetLabel(tg) }}</option>
                   </select>
                 </div>
-                <div class="field">
+                <div v-if="job.kind === 'translate'" class="field">
                   <label>{{ $t('aiCenter.jobBilingual') }}</label>
                   <label class="aic-chk">
                     <input type="checkbox" v-model="job.bilingual" />
@@ -794,7 +795,7 @@ const preview = reactive({ count: -1, estimate_chars: 0, loading: false })
 const jobs = reactive({ budget_chars_per_run: 0, job_concurrency: 2 })
 const batches = ref([])
 const active = ref(null)
-const scopes = ref({ translate: [], plot: [], tags: [] })
+const scopes = ref({ translate: [], plot: [], tags: [], meta: [] })
 const targets = ref(['zh-Hans', 'zh-Hant', 'en'])
 const detailBatch = ref(null)
 const detail = reactive({ items: [], page: 1, pages: 1, total: 0, status: '' })
@@ -806,6 +807,7 @@ const SCOPE_LABEL = {
   no_plot: 'aiCenter.scopeNoPlot',
   from_meta: 'aiCenter.scopeFromMeta',
   no_ai_tags: 'aiCenter.scopeNoAiTags',
+  no_translation: 'aiCenter.scopeNoTranslation',
   failed: 'aiCenter.scopeFailed',
 }
 const STATUS_LABEL = {
@@ -825,6 +827,7 @@ const TARGET_LABEL = {
 function kindLabel(kind) {
   if (kind === 'plot') return t('settings.aiJobsPlot')
   if (kind === 'tags') return t('settings.aiJobsTags')
+  if (kind === 'meta') return t('settings.aiJobsMeta')
   return t('settings.aiJobsTranslate')
 }
 function scopeLabel(scope) {
@@ -874,6 +877,8 @@ function jobBody() {
   if (job.kind === 'translate') {
     body.target = job.target
     body.bilingual = !!job.bilingual
+  } else if (job.kind === 'meta') {
+    body.target = job.target
   }
   return body
 }

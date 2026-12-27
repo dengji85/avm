@@ -2,6 +2,7 @@
 import { ref, reactive, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { state } from '../state.js'
 import ExtPanel from '../components/ExtPanel.vue'
+import BackupPanel from '../components/BackupPanel.vue'
 import {
   API, getConfig, putConfig, listProviders, testScraper as apiTest, aiAsrStatus,
   parsePreview as apiParse, fsList, sniffCovers, extractAllCovers, csvUrl, cacheAvatars,
@@ -42,6 +43,7 @@ const TABS = [
   ['subtitles', 'settings.tab.subtitles'],
   ['ingest', 'settings.tab.ingest'],
   ['notify', 'settings.tab.notify'],
+  ['backup', 'settings.tab.backup'],
   ['remote', 'settings.tab.remote'],
   ['privacy', 'settings.tab.privacy'],
   ['ext', 'settings.tab.ext'],
@@ -62,6 +64,7 @@ const TAB_ICONS = {
   subtitles: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 3V6a1 1 0 0 1 1-1zM7 10h6M7 13h9',
   ingest: 'M10 3a2 2 0 0 1 2 2v1h3.5a1.5 1.5 0 0 1 1.5 1.5V11h1a2 2 0 1 1 0 4h-1v3.5a1.5 1.5 0 0 1-1.5 1.5H12v-1a2 2 0 1 0-4 0v1H4.5A1.5 1.5 0 0 1 3 18.5V15H2a2 2 0 1 1 0-4h1V7.5A1.5 1.5 0 0 1 4.5 6H8V5a2 2 0 0 1 2-2z',
   notify: 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
+  backup: 'M4 5h16a1 1 0 0 1 1 1v3H3V6a1 1 0 0 1 1-1zM3 12h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM7 16h4',
   remote: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z',
   privacy: 'M6 10V7a6 6 0 0 1 12 0v3M5 10h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM12 15v2',
   ext: 'M3 8h18v12H3zM8 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18M10 13v2h4v-2',
@@ -3299,6 +3302,8 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
           </div>
         </div>
       </template>
+
+      <BackupPanel v-else-if="tab === 'backup'" />
 
       <!-- ============ 远程（访问与远程） ============ -->
       <template v-else-if="tab === 'remote'">

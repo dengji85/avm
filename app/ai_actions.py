@@ -401,8 +401,9 @@ def test_action_samples(action_id: int, limit: int = 20) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------ AI 批量任务
 
-_JOB_TITLES = {"translate": "字幕翻译", "plot": "剧情简介", "tags": "AI 标签"}
-_JOB_CHARS = {"translate": 8000, "plot": 6000, "tags": 1500}
+_JOB_TITLES = {"translate": "字幕翻译", "plot": "剧情简介", "tags": "AI 标签",
+               "meta": "元数据翻译"}
+_JOB_CHARS = {"translate": 8000, "plot": 6000, "tags": 1500, "meta": 1200}
 
 
 def plan_ai_job(kind: str, scope: str, *, filters: Optional[Dict[str, Any]] = None,

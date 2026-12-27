@@ -159,6 +159,7 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
     SCAN.start()
 
     # 1) 内存索引，支撑增量跳过
+    cold_ids: set = set()
     conn = connect()
     try:
         existing = {
@@ -167,6 +168,12 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
                 "SELECT id, movie_id, path, size, mtime, missing, quick_hash, strm_url, "
                 "sub_tracks, sub_probe_at FROM movie_files"
             )
+        }
+        # 冷归档影片的实体文件在冷盘上，冷盘常离线，不参与扫描缺失判定；
+        # 其在线/离线状态由冷归档模块按 cold_root 探针单独管理，避免被误标缺失后清理。
+        cold_ids = {
+            r[0] for r in conn.execute(
+                "SELECT id FROM movies WHERE COALESCE(cold_at,'') <> ''")
         }
         # 根状态落库，供维护页显示「上次可用时间」
         roots_mod.save_states(conn, root_states)
@@ -218,6 +225,8 @@ def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False,
     lowered_roots = [r.replace("\\", "/").lower().rstrip("/") for r in usable_roots]
     removed = set()
     for p in existing.keys():
+        if existing[p].get("movie_id") in cold_ids:
+            continue
         lp = p.replace("\\", "/").lower()
         if not any(lp.startswith(r + "/") or lp == r for r in lowered_roots):
             continue

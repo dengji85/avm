@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
-from . import subqc
+from . import meta_translate, subqc
 from .db import db, query_all, query_one
 
 #: 每种任务支持的范围预设：前端据此渲染下拉，后端只做白名单校验
@@ -16,6 +16,7 @@ SCOPES: Dict[str, List[str]] = {
     "translate": ["untranslated", "all_subtitled", "failed", "ids", "latest", "filters"],
     "plot": ["no_plot", "from_meta", "failed", "ids", "latest", "filters"],
     "tags": ["no_ai_tags", "ids", "latest", "filters"],
+    "meta": ["no_translation", "ids", "latest", "filters"],
 }
 
 
@@ -69,13 +70,17 @@ def scope_ids(kind: str, payload: Dict[str, Any]) -> List[int]:
         raise ValueError("不支持的范围：%s（可用：%s）"
                          % (scope or "空", "/".join(SCOPES.get(kind, []))))
 
+    target = str(payload.get("target") or "zh-Hans")
+    if kind == "meta" and target not in meta_translate.TARGETS:
+        raise ValueError("不支持的目标语言：%s（可用：%s）"
+                         % (target, "/".join(meta_translate.TARGETS)))
+
     ids = parse_ids(payload.get("ids"))
     if ids:
         return ids[:500]
     if scope == "ids":
         return []
 
-    target = str(payload.get("target") or "zh-Hans")
     clauses: List[str] = []
     args: List[Any] = []
 
@@ -115,6 +120,15 @@ def scope_ids(kind: str, payload: Dict[str, Any]) -> List[int]:
     elif kind == "tags":
         if scope == "no_ai_tags":
             clauses.append("COALESCE(TRIM(m.tags_ai), '') IN ('', '[]')")
+    elif kind == "meta":
+        if scope == "no_translation":
+            # 有标题 / 简介、并且还没有该目标语言的缓存记录（已同语言的也记缓存，
+            # 所以不会反复被选中；改了源文本的旧缓存按「已翻译」算，需 force 重译）
+            clauses.append("(COALESCE(TRIM(m.title), '') <> '' OR "
+                           "COALESCE(TRIM(m.plot), '') <> '')")
+            clauses.append("NOT EXISTS(SELECT 1 FROM movie_translations t "
+                           "WHERE t.movie_id = m.id AND t.lang = ?)")
+            args.append(target)
 
     f_clauses, f_args = filter_clauses(payload.get("filters") or {})
     clauses.extend(f_clauses)

@@ -52,6 +52,7 @@ def _snapshot_row(row: Optional[Dict[str, Any]]) -> str:
         return ""
     keep = {}
     for k in ("id", "movie_id", "path", "filename", "size", "mtime", "part", "quick_hash",
+              "full_hash", "hash_state", "hash_at", "probe_state", "probe_note", "probe_at",
               "kind", "sub_tracks", "sub_probe_at", "strm_url"):
         if k in row:
             keep[k] = row.get(k)
@@ -216,7 +217,9 @@ def restore(conn, deleted_id: int) -> Dict[str, Any]:
             restored_file = True
         elif frow:
             cols = [k for k in ("id", "movie_id", "path", "filename", "size", "mtime", "part",
-                                "quick_hash", "kind", "sub_tracks", "sub_probe_at", "strm_url")
+                                "quick_hash", "full_hash", "hash_state", "hash_at",
+                                "probe_state", "probe_note", "probe_at",
+                                "kind", "sub_tracks", "sub_probe_at", "strm_url")
                     if k in frow]
             if "id" in cols and "movie_id" in cols:
                 vals = [frow.get(c) for c in cols]

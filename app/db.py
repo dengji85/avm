@@ -853,6 +853,63 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "items_json TEXT DEFAULT '', "
         "created_at TEXT DEFAULT (datetime('now','localtime')), "
         "undone_at TEXT DEFAULT '')")
+    # 全量哈希与坏片巡检：full_hash 是整文件 SHA256（区别于首尾采样的 quick_hash）
+    file_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_files)")}
+    for col, typ in (("full_hash", "TEXT DEFAULT ''"), ("hash_state", "TEXT DEFAULT ''"),
+                     ("hash_at", "TEXT DEFAULT ''"), ("probe_state", "TEXT DEFAULT ''"),
+                     ("probe_note", "TEXT DEFAULT ''"), ("probe_at", "TEXT DEFAULT ''")):
+        if col not in file_cols:
+            conn.execute("ALTER TABLE movie_files ADD COLUMN %s %s" % (col, typ))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_files_full_hash ON movie_files(full_hash)")
+    # 坏片 / 静默损坏问题（按 file_id + kind 唯一，可标记已处理）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS integrity_issues ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "file_id INTEGER DEFAULT 0, movie_id INTEGER DEFAULT 0, "
+        "path TEXT DEFAULT '', kind TEXT DEFAULT '', detail TEXT DEFAULT '', "
+        "size INTEGER DEFAULT 0, detected_at TEXT DEFAULT (datetime('now','localtime')), "
+        "resolved_at TEXT DEFAULT '', UNIQUE(file_id, kind))")
+    # 完全同内容副本整合批次（支持撤销：硬链接复原独立副本 / 从回收站还原删除）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS integrity_batches ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "action TEXT DEFAULT 'hardlink', items_json TEXT DEFAULT '', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "undone_at TEXT DEFAULT '')")
+    # 冷归档（把实体文件迁到冷盘，库内保留可搜元数据与封面；与 archived_at 的空壳归档语义不同）
+    movie_cols = {r[1] for r in conn.execute("PRAGMA table_info(movies)")}
+    for col in ("cold_at", "cold_root", "cold_origin"):
+        if col not in movie_cols:
+            conn.execute("ALTER TABLE movies ADD COLUMN %s TEXT DEFAULT ''" % col)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_cold_at ON movies(cold_at)")
+    # 冷归档 / 回迁批次：一次操作一行，items_json 记录文件迁移细节以支持撤销
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cold_batches ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "action TEXT DEFAULT 'archive', mode TEXT DEFAULT 'move', "
+        "items_json TEXT DEFAULT '', note TEXT DEFAULT '', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), "
+        "undone_at TEXT DEFAULT '')")
+    # 容量快照：定时记录馆藏体积与空闲空间，供容量趋势展示
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS capacity_snapshots ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "captured_at TEXT DEFAULT (datetime('now','localtime')), "
+        "total_bytes INTEGER DEFAULT 0, media_bytes INTEGER DEFAULT 0, "
+        "cold_bytes INTEGER DEFAULT 0, free_bytes INTEGER DEFAULT 0, "
+        "detail_json TEXT DEFAULT '')")
+    # 元数据翻译缓存：标题 / 简介按「影片 + 语言 + 字段」各存一条，source_hash 是
+    # 翻译时的源文本 SHA1；重新刮削改了标题或简介后旧译文自动失效（见 meta_translate.py）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS movie_translations ("
+        "movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE, "
+        "lang TEXT NOT NULL, field TEXT NOT NULL, "
+        "source_hash TEXT NOT NULL DEFAULT '', source_text TEXT NOT NULL DEFAULT '', "
+        "text TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', "
+        "updated_at TEXT NOT NULL DEFAULT '', "
+        "PRIMARY KEY (movie_id, lang, field))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_translations_lang "
+                 "ON movie_translations(lang, field)")
     conn.commit()
 
 

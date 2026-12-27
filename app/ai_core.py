@@ -645,9 +645,11 @@ def chat_stream(cfg: AIConfig, messages: List[Dict[str, Any]], *,
 
 
 def chat_json(cfg: AIConfig, messages: List[Dict[str, str]], *,
-              max_tokens: int = 400, purpose: str = "") -> Any:
+              max_tokens: int = 400, purpose: str = "",
+              use_cache: bool = False) -> Any:
     """发送请求并解析 JSON 响应；模型没给合法 JSON 时抛 AiError。"""
-    text = chat(cfg, messages, max_tokens=max_tokens, purpose=purpose or "json")
+    text = chat(cfg, messages, max_tokens=max_tokens, purpose=purpose or "json",
+                use_cache=use_cache)
     start, end = text.find("{"), text.rfind("}") + 1
     if start < 0 or end <= start:
         raise AiError("模型未返回 JSON：%s" % text[:120])

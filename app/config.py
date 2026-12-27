@@ -526,8 +526,29 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "scan_done": True,
             "disk_alert": True,
             "task_done": False,
+            "backup_done": True,
         },
         "channels": [],
+    },
+    # 全量备份 / 一键恢复 / 异地备份：destinations 里的 password 属凭据，
+    # 不随 GET /config 明文下发；类型 local（本地或网络挂载目录）/ webdav。
+    "backup": {
+        "auto": {"enabled": False, "cron": "0 3 * * *", "keep": 7},
+        "destinations": [],
+    },
+    # 容量与冷归档：cold_roots 记冷盘根目录（容量视图与离线自检用），
+    # snapshot_hour 为每日记录容量快照的小时（-1 = 关闭）。
+    "archive": {
+        "cold_roots": [],
+        "snapshot_hour": 3,
+    },
+    # 全量哈希与坏片巡检：enabled 默认关（避免无 ffmpeg 时全库扫描），
+    # mode=verify 对比已有基线发现静默损坏，full 顺便跑 ffprobe 容器探测。
+    "integrity": {
+        "enabled": False,
+        "cron": "0 4 * * 0",
+        "mode": "verify",
+        "notify_on_issues": True,
     },
     "media": {
         # 媒体资源本地落盘目录（相对于 data/，或填绝对路径以支持独立磁盘/迁移）
@@ -941,6 +962,12 @@ def public_config(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
     notify = data.get("notify")
     if isinstance(notify, dict):
         notify.pop("channels", None)
+    # 异地备份目标的密码绝不下发明文；只回传「是否已设置」供 UI 显示
+    backup = data.get("backup")
+    if isinstance(backup, dict):
+        for dest in (backup.get("destinations") or []):
+            if isinstance(dest, dict):
+                dest["has_password"] = bool(dest.pop("password", None))
     return data
 
 

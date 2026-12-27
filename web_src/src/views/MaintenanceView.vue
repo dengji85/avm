@@ -12,6 +12,8 @@ import AdCheckTab from './maintenance/AdCheckTab.vue'
 import SourceHealthTab from './maintenance/SourceHealthTab.vue'
 import ImportTab from './maintenance/ImportTab.vue'
 import OrganizeTab from './maintenance/OrganizeTab.vue'
+import ArchiveTab from './maintenance/ArchiveTab.vue'
+import IntegrityTab from './maintenance/IntegrityTab.vue'
 import TrashTab from './maintenance/TrashTab.vue'
 
 // 维护中心导航：左侧竖排固定列出全部入口，直接绑定 state.maintTab。
@@ -20,6 +22,7 @@ const CHECK_TABS = [
   { id: 'overview', label: 'maint.overview', icon: '🏠' },
   { id: 'missing', label: 'maint.missingTab', icon: '⛔' },
   { id: 'storage', label: 'maint.storage', icon: '🩺' },
+  { id: 'integrity', label: 'int.tab', icon: '🔬' },
   { id: 'sources', label: 'maint.sourcesTab', icon: '🔗' },
   { id: 'failures', label: 'maint.failTitle', icon: '🔎' },
   { id: 'logs', label: 'maint.logs', icon: '📜' },
@@ -27,6 +30,7 @@ const CHECK_TABS = [
 const TOOL_TABS = [
   { id: 'import', label: 'maint.importTab', icon: '📥' },
   { id: 'organize', label: 'maint.organizeTab', icon: '🗂' },
+  { id: 'archive', label: 'maint.archiveTab', icon: '❄️' },
   { id: 'ad', label: 'maint.adTab', icon: '📢' },
   { id: 'subtitle', label: 'maint.subtitle', icon: '💬' },
   { id: 'export', label: 'maint.export', icon: '⤓' },
@@ -75,6 +79,7 @@ const setTab = (id) => { state.maintTab = id }
         <OverviewTab v-show="state.maintTab === 'overview'" />
         <MissingTab v-show="state.maintTab === 'missing'" />
         <StorageHealthTab v-show="state.maintTab === 'storage'" />
+        <IntegrityTab v-show="state.maintTab === 'integrity'" />
         <SourceHealthTab v-show="state.maintTab === 'sources'" />
         <ImportTab v-show="state.maintTab === 'import'" />
         <AdCheckTab v-show="state.maintTab === 'ad'" />
@@ -83,6 +88,7 @@ const setTab = (id) => { state.maintTab = id }
         <ScrapeLogsTab v-show="state.maintTab === 'logs'" />
         <NfoExportTab v-show="state.maintTab === 'export'" />
         <OrganizeTab v-show="state.maintTab === 'organize'" />
+        <ArchiveTab v-show="state.maintTab === 'archive'" />
         <TrashTab v-show="state.maintTab === 'trash'" />
       </div>
     </div>

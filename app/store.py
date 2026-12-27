@@ -626,7 +626,8 @@ def prune_missing(conn: sqlite3.Connection, alive_paths: set[str], roots: Sequen
     lowered_roots = [r.replace("\\", "/").lower().rstrip("/") for r in roots]
     rows = conn.execute(
         "SELECT id, path, movie_id, missing, missing_since FROM movie_files "
-        "WHERE COALESCE(kind,'local') <> 'online'").fetchall()
+        "WHERE COALESCE(kind,'local') <> 'online' "
+        "AND movie_id NOT IN (SELECT id FROM movies WHERE COALESCE(cold_at,'') <> '')").fetchall()
     for row in rows:
         if skip_prefixes and under_any(row["path"], skip_prefixes):
             continue  # 所在盘当前不可用：不动
@@ -675,7 +676,8 @@ def check_missing_files(conn: sqlite3.Connection,
     rows = query_all(
         conn,
         "SELECT id, path FROM movie_files WHERE COALESCE(missing,0)=0 "
-        "AND COALESCE(kind,'local') <> 'online'",
+        "AND COALESCE(kind,'local') <> 'online' "
+        "AND movie_id NOT IN (SELECT id FROM movies WHERE COALESCE(cold_at,'') <> '')",
     )
     checked = 0
     marked = 0
@@ -743,6 +745,7 @@ SELECT m.id, m.key, m.code, m.has_code, m.title, m.original_title, m.release_dat
        m.file_count, m.subtitle, m.embed_sub, m.embed_sub_zh, m.embed_sub_zh_kind,
        m.uncensored, m.leak, m.hd4k, m.vr, m.scraped_at,
        m.archived_at, m.archive_reason,
+       m.cold_at, m.cold_root, m.cold_origin,
        m.created_at, m.folder,
        st.name AS studio, se.name AS series,
        (SELECT group_concat(a.name, '||') FROM movie_actress ma
@@ -1794,6 +1797,9 @@ def movie_detail(conn: sqlite3.Connection, movie_id: int) -> Optional[Dict[str, 
         (movie_id,)))
     row["progress"] = movie_progress(conn, movie_id)
     row["subtitles"] = subtitles.list_subtitles(conn, movie_id)
+    # 元数据翻译缓存：只回传与当前标题 / 简介源文本匹配的译文，{lang: {title, plot}}
+    from . import meta_translate
+    row["translations"] = meta_translate.cached_map(conn, movie_id)
     return row
 
 

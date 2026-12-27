@@ -646,6 +646,8 @@ export const ingestMatch = (params) => get('/ingest/match', params)
 export const ingestLink = (body) => post('/ingest/link', body)
 export const ingestEvent = (body) => post('/ingest/events', body)
 export const movieSources = (id) => get(`/movies/${id}/sources`)
+/* 元数据翻译：标题 / 简介译成目标语言（后端按源文本缓存，不改原文） */
+export const metaTranslate = (id, body = {}) => post(`/movies/${id}/meta-translate`, body)
 export const setPrimarySource = (id) => put(`/sources/${id}/primary`)
 export const deleteSource = (id) => del(`/sources/${id}`)
 export const addMovieSource = (id, body) => post(`/movies/${id}/sources`, body)
@@ -716,3 +718,47 @@ export const subProbeCancel = () => post('/subscriptions/probe/cancel', {})
 // 单条立即重探（同步，秒级）：卡片上的「重新探测」
 export const subProbeOne = (id) => post(`/subscriptions/findings/${id}/probe`, {})
 export const subUnread = () => get('/subscriptions/unread-count')
+
+/* ---------------- 全量备份 / 一键恢复 / 异地备份 ---------------- */
+export const getBackup = () => get('/backup')
+export const backupState = () => get('/backup/state')
+export const backupStart = (body = {}) => post('/backup/start', body)
+export const backupCancel = () => post('/backup/cancel', {})
+export const backupDelete = (name) => del(`/backup/${encodeURIComponent(name)}`)
+export const backupDownloadUrl = (name) => `${API}/backup/download/${encodeURIComponent(name)}`
+export const backupInspect = (name) => post('/backup/inspect', { name })
+export const backupRestore = (name, confirm_token) => post('/backup/restore', { name, confirm_token })
+export const backupImport = (file) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return post('/backup/import', fd)
+}
+export const backupTestDest = (dest) => post('/backup/destinations/test', dest)
+export const backupSchedulePreview = (expr, count = 3) =>
+  get('/backup/schedule/preview', { expr, count })
+
+/* ---------------- 容量视图 / 冷归档 ---------------- */
+export const getCapacity = () => get('/capacity')
+export const capacitySnapshot = () => post('/capacity/snapshot', {})
+export const coldCandidates = (params = {}) => get('/cold/candidates', params)
+export const coldPlan = (body) => post('/cold/plan', body)
+export const coldRestorePlan = (body) => post('/cold/restore-plan', body)
+export const coldStart = (plan_token) => post('/cold/start', { plan_token })
+export const coldState = () => get('/cold/state')
+export const coldCancel = () => post('/cold/cancel', {})
+export const coldBatches = (limit = 30) => get('/cold/batches', { limit })
+export const coldUndo = (batchId) => post(`/cold/undo/${batchId}`, {})
+
+/* ---------------- 全量哈希 / 坏片巡检 / 同内容副本整合 ---------------- */
+export const getHashCheck = () => get('/hashcheck')
+export const integrityState = () => get('/hashcheck/state')
+export const integrityStart = (body = {}) => post('/hashcheck/start', body)
+export const integrityCancel = () => post('/hashcheck/cancel', {})
+export const integrityIssues = (params = {}) => get('/hashcheck/issues', params)
+export const integrityResolve = (issueId) => post(`/integrity/issues/${issueId}/resolve`, {})
+export const integrityDuplicates = () => get('/hashcheck/duplicates')
+export const integrityConsolidate = (body) => post('/hashcheck/consolidate', body)
+export const integrityBatches = (limit = 30) => get('/hashcheck/batches', { limit })
+export const integrityUndo = (batchId) => post(`/integrity/undo/${batchId}`, {})
+export const integritySchedulePreview = (expr, count = 3) =>
+  get('/hashcheck/schedule/preview', { expr, count })

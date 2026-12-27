@@ -861,16 +861,17 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "function",
             "function": {
                 "name": "ai_job_plan",
-                "description": "生成 AI 批量任务草稿：字幕翻译 / 剧情简介 / AI 标签。"
+                "description": "生成 AI 批量任务草稿：字幕翻译 / 剧情简介 / AI 标签 / 元数据翻译。"
                                "先估算命中数量、样例、预计字符与预算，不会立即提交。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "kind": {"type": "string", "enum": ["translate", "plot", "tags"]},
+                        "kind": {"type": "string", "enum": ["translate", "plot", "tags", "meta"]},
                         "scope": {"type": "string",
                                   "description": "translate: untranslated/all_subtitled/failed/ids/latest/filters；"
                                                  "plot: no_plot/from_meta/failed/ids/latest/filters；"
-                                                 "tags: no_ai_tags/ids/latest/filters"},
+                                                 "tags: no_ai_tags/ids/latest/filters；"
+                                                 "meta: no_translation/ids/latest/filters"},
                         "filters": {"type": "object"},
                         "limit": {"type": "integer"},
                         "target": {"type": "string"},

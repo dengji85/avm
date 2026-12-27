@@ -6,6 +6,7 @@
 - ``scan_done``         媒体库扫描完成（有新增）
 - ``disk_alert``        存储位置不可用（外接盘 / NAS 掉线）
 - ``task_done``         后台任务完成（批量海报 / 整库重算标签）
+- ``backup_done``       全量备份 / 恢复完成或失败
 
 渠道类型：webhook（通用 JSON POST）/ bark / ntfy / telegram / wecom / feishu。
 
@@ -25,12 +26,13 @@ from .proxy import proxies_for
 from .threadpool import submit_task
 
 CHANNEL_TYPES = ("webhook", "bark", "ntfy", "telegram", "wecom", "feishu")
-EVENT_KEYS = ("subscription_new", "scan_done", "disk_alert", "task_done")
+EVENT_KEYS = ("subscription_new", "scan_done", "disk_alert", "task_done", "backup_done")
 DEFAULT_EVENTS: Dict[str, bool] = {
     "subscription_new": True,
     "scan_done": True,
     "disk_alert": True,
     "task_done": False,
+    "backup_done": True,
 }
 # 渠道配置里属于凭据的字段：不回显，保存时留空 = 不修改
 SECRET_FIELDS = ("url", "token", "key")

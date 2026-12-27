@@ -518,6 +518,9 @@ def _startup() -> None:
     _start_auto_scan()
     _start_auto_renew()
     _start_subscription_scan()
+    _start_auto_backup()
+    _start_capacity_snapshot()
+    _start_integrity_scan()
     # 目录监控：下载目录一有新文件就自动增量扫描（library.watch_enabled 控制）
     try:
         from . import watch
@@ -675,6 +678,71 @@ def _start_subscription_scan() -> None:
             time.sleep(30)
 
     threading.Thread(target=_loop, name="auto-subscription", daemon=True).start()
+
+
+def _start_auto_backup() -> None:
+    """后台定时全量备份：按 backup.auto.cron 触发，与订阅定时同样每半分钟醒一次。
+
+    只做定时器：「该不该跑」交给 ``backup_job.schedule_should_run``（cron 校验 +
+    上次执行分钟去重，关机错过的时刻下次启动会补一次），打包 / 异地推送 /
+    进度取消都在 ``backup_job`` 里。
+    """
+    import threading
+
+    from . import backup_job
+
+    def _loop() -> None:
+        time.sleep(60)          # 启动后先让服务完全就绪，避开首屏与扫描高峰
+        while True:
+            try:
+                if backup_job.schedule_should_run():
+                    backup_job.start(trigger="auto")
+                    backup_job.mark_ran()
+            except Exception:  # noqa: BLE001 后台任务不因单轮失败退出
+                pass
+            time.sleep(30)
+
+    threading.Thread(target=_loop, name="auto-backup", daemon=True).start()
+
+
+def _start_capacity_snapshot() -> None:
+    """每日容量快照：按 archive.snapshot_hour（默认 3 点）记一条趋势数据。"""
+    import threading
+
+    from . import capacity
+
+    def _loop() -> None:
+        time.sleep(90)
+        while True:
+            try:
+                if capacity.schedule_should_run():
+                    capacity.snapshot()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(300)      # 5 分钟醒一次，snapshot_hour 窗口内只记一次
+
+    threading.Thread(target=_loop, name="capacity-snapshot", daemon=True).start()
+
+
+def _start_integrity_scan() -> None:
+    """定时全量哈希 / 坏片巡检：按 integrity.cron 触发，同分钟只跑一次。"""
+    import threading
+
+    from . import integrity_job
+
+    def _loop() -> None:
+        time.sleep(120)
+        while True:
+            try:
+                if integrity_job.schedule_should_run():
+                    icfg = load_config().get("integrity") or {}
+                    integrity_job.start(action=str(icfg.get("mode") or "verify"))
+                    integrity_job.mark_ran()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(60)
+
+    threading.Thread(target=_loop, name="integrity-scan", daemon=True).start()
 
 
 @app.exception_handler(Exception)

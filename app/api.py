@@ -30,7 +30,7 @@ from fastapi.responses import (FileResponse, PlainTextResponse, RedirectResponse
 
 from . import ai as ai_mod
 from . import (ai_core, ai_extra, ai_job_scope, ai_jobs, asr, dedupe, dlna,
-               emby as emby_mod, images, nfo_writer, plugins, providers,
+               emby as emby_mod, images, meta_translate, nfo_writer, plugins, providers,
                scanner, scraper, scrape_diag, store, subprobe, subqc, subtext,
                subtitles, translate, vtt)
 from .config import (COVER_DIR, DATA_DIR, IN_CONTAINER, avatar_dir, _deep_merge,
@@ -46,12 +46,17 @@ log = logging.getLogger("avm.stream")
 # 按领域拆出的子路由（阶段 2）：路径与行为不变，只是文件分开。
 from .routers import adcheck as _adcheck_api        # noqa: E402
 from .routers import ai_actions as _ai_actions_api  # noqa: E402
+from .routers import backup as _backup_api          # noqa: E402
+from .routers import capacity as _capacity_api      # noqa: E402
+from .routers import cold as _cold_api              # noqa: E402
+from .routers import hashcheck as _hashcheck_api    # noqa: E402
 from .routers import covers as _covers_api          # noqa: E402
 from .routers import ext as _ext_api                # noqa: E402
 from .routers import ingest as _ingest_api          # noqa: E402
 from .routers import logs as _logs_api              # noqa: E402
 from .routers import markers as _markers_api        # noqa: E402
 from .routers import metatube as _metatube_api      # noqa: E402
+from .routers import meta_translate as _meta_translate_api  # noqa: E402
 from .routers import notify as _notify_api          # noqa: E402
 from .routers import organize as _organize_api      # noqa: E402
 from .routers import subscriptions as _subscriptions_api  # noqa: E402
@@ -61,12 +66,17 @@ from .routers import trash as _trash_api            # noqa: E402
 
 router.include_router(_adcheck_api.router)
 router.include_router(_ai_actions_api.router)
+router.include_router(_backup_api.router)
+router.include_router(_capacity_api.router)
+router.include_router(_cold_api.router)
+router.include_router(_hashcheck_api.router)
 router.include_router(_covers_api.router)
 router.include_router(_ext_api.router)
 router.include_router(_ingest_api.router)
 router.include_router(_logs_api.router)
 router.include_router(_markers_api.router)
 router.include_router(_metatube_api.router)
+router.include_router(_meta_translate_api.router)
 router.include_router(_notify_api.router)
 router.include_router(_organize_api.router)
 router.include_router(_subscriptions_api.router)
@@ -1927,9 +1937,25 @@ def _ai_tags_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             "model": ai_core.AIConfig.from_config(cfg).model}
 
 
+def _ai_meta_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """批量元数据翻译：译标题 / 简介并写缓存（不改原文）。"""
+    target = str(payload.get("target") or "zh-Hans")
+    r = meta_translate.translate_movie(movie_id, target)
+    fields = r.get("fields") or {}
+    errored = [k for k, v in fields.items() if str(v.get("error") or "")]
+    if not r.get("translated") and not any(v.get("skipped") for v in fields.values()) \
+            and errored:
+        raise RuntimeError("；".join(str(fields[k]["error"]) for k in errored))
+    return {"chars": int(r.get("chars") or 0),
+            "fields": r.get("translated") or 0,
+            "model": str(r.get("model") or
+                         ai_core.AIConfig.from_config(load_config(refresh=True)).model)}
+
+
 ai_jobs.register_handler("translate", _ai_translate_handler)
 ai_jobs.register_handler("plot", _ai_plot_handler)
 ai_jobs.register_handler("tags", _ai_tags_handler)
+ai_jobs.register_handler("meta", _ai_meta_handler)
 
 # 每种任务支持的范围预设：前端据此渲染下拉，后端只做白名单校验
 _AI_SCOPES: Dict[str, List[str]] = ai_job_scope.SCOPES
@@ -1962,7 +1988,7 @@ def ai_jobs_preview(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any
                 "SELECT id, code, title, plot, embed_sub FROM movies WHERE id IN (%s) "
                 "ORDER BY id DESC" % ph, tuple(ids[:10]))
     # 粗估：翻译按每部约 8k 字、简介按每次约 6k 字（真实值取决于字幕长度）
-    per = {"translate": 8000, "plot": 6000, "tags": 1500}.get(kind, 6000)
+    per = {"translate": 8000, "plot": 6000, "tags": 1500, "meta": 1200}.get(kind, 6000)
     return {"ok": True, "kind": kind, "count": len(ids),
             "sample": sample, "estimate_chars": len(ids) * per, "ids": ids}
 
@@ -3987,6 +4013,24 @@ def put_config(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
                     s["headers"] = keep
                 elif not s.get("headers"):
                     s.pop("headers", None)
+    # 异地备份目标密码同样不下发前端：留空 = 没改，按 id 沿用已保存的密码
+    bk_patch = payload.get("backup")
+    if isinstance(bk_patch, dict):
+        dests = bk_patch.get("destinations")
+        if isinstance(dests, list):
+            saved = {
+                str(d.get("id") or ""): d.get("password")
+                for d in ((load_config().get("backup") or {}).get("destinations") or [])
+                if isinstance(d, dict)
+            }
+            for d in dests:
+                if not isinstance(d, dict) or str(d.get("password") or "").strip():
+                    continue
+                keep = saved.get(str(d.get("id") or ""))
+                if keep:
+                    d["password"] = keep
+                else:
+                    d.pop("password", None)
     result = update_config(payload)
     # 额外请求头是「整体替换」的字典：deep merge 会把 {} 当成没改动，
     # 导致删掉的请求头依然生效（例如旧的自定义 Referer 覆盖系统 Referer）。

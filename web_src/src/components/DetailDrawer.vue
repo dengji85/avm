@@ -11,7 +11,7 @@ import {
   adCheckResult, adCheckRunOne, adSheetUrl,
   movieSources, setPrimarySource, deleteSource, addMovieSource,
   toggleSource, checkSource, refreshSource, probeSource,
-  movieMarkers, updateMovieMarker, deleteMovieMarker,
+  movieMarkers, updateMovieMarker, deleteMovieMarker, metaTranslate,
   subTargets, subTargetFromLibrary,
 } from '../api.js'
 import SubtitleSummary from './SubtitleSummary.vue'
@@ -21,7 +21,7 @@ import {
   toast, confirmDialog, copyText, coverFallback, avatarFallback, fmtSize, fmtDuration,
   fmtDate, fmtAgo, qualityTag, isLocalHost,
 } from '../utils.js'
-import { t } from '../i18n/index.js'
+import { t, useI18n } from '../i18n/index.js'
 import { useTasks } from '../composables/useTasks.js'
 import { aiWorkspace as ws } from '../composables/aiWorkspace.js'
 
@@ -460,6 +460,61 @@ async function stopCast() {
 
 const open = computed(() => !!state.currentId)
 const id = computed(() => state.currentId)
+
+/* 元数据翻译：标题 / 简介的 AI 译文由后端按「影片 + 语言 + 字段」缓存并校验源文本；
+   这里只负责取当前界面语言对应的译文、发起翻译请求；原文（mv.title / mv.plot）不改 */
+const { lang: uiLang } = useI18n()
+const metaTr = reactive({ busy: false, showOriginal: false })
+const metaTarget = computed(() => {
+  const code = String(uiLang.value || 'zh-CN')
+  if (code === 'zh-TW') return 'zh-Hant'
+  if (code === 'en') return 'en'
+  return 'zh-Hans'
+})
+const metaTargetLabel = computed(() => ({
+  'zh-Hans': t('detail.aiTargetHans'),
+  'zh-Hant': t('detail.aiTargetHant'),
+  en: t('detail.aiTargetEn'),
+}[metaTarget.value] || metaTarget.value))
+const metaTrPack = computed(() => {
+  const all = (mv.value && mv.value.translations) || {}
+  return all[metaTarget.value] || {}
+})
+const titleTr = computed(() => {
+  const src = (mv.value && mv.value.title) || ''
+  const tr = metaTrPack.value.title || ''
+  return tr && tr !== src ? tr : ''
+})
+const plotTr = computed(() => {
+  const tr = metaTrPack.value.plot || ''
+  return tr && tr !== ((mv.value && mv.value.plot) || '') ? tr : ''
+})
+const hasMetaTr = computed(() => !!(titleTr.value || plotTr.value))
+watch(metaTarget, () => { metaTr.showOriginal = false })
+
+async function runMetaTranslate() {
+  if (!id.value || metaTr.busy) return
+  metaTr.busy = true
+  try {
+    const target = metaTarget.value
+    const r = await metaTranslate(id.value, { target })
+    if (mv.value) {
+      const cur = ((mv.value.translations || {})[target]) || {}
+      const next = { ...cur }
+      Object.entries(r.fields || {}).forEach(([k, v]) => {
+        if (v && v.text) next[k] = v.text
+      })
+      mv.value = { ...mv.value, translations: { ...(mv.value.translations || {}), [target]: next } }
+    }
+    metaTr.showOriginal = false
+    toast(t('detail.metaTranslated'), 'ok')
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    metaTr.busy = false
+  }
+}
+
 // 封面 / 海报地址上的时间戳版本号：换图（上传、抽帧、刮削替换）时递增，
 // 强制浏览器重新取图。文件名由后端 safe_key 决定、同一部片永远同名，没有版本号
 // 的话浏览器一直用缓存，会看到「刮成功了封面还是旧的」。
@@ -740,6 +795,7 @@ async function load() {
   adSheetOpen.value = false
   tagMenuId.value = 0
   versions.value = null
+  metaTr.showOriginal = false
   loadAd()
   try {
     const m = await getMovie(id.value)
@@ -1523,6 +1579,9 @@ onBeforeUnmount(() => {
                   <!-- 沉浸布局：标题/番号/时长/评分压在图上，首屏就能看到关键信息 -->
                   <div v-if="state.detailLayout === 'hero'" class="dd-hero-info">
                     <div class="dhi-title">{{ mv.title || mv.code }}</div>
+                    <div v-if="titleTr" class="dhi-tr" :title="titleTr">
+                      <span class="dhi-tr-tag">{{ $t('detail.metaTranslatedTag') }}</span>{{ titleTr }}
+                    </div>
                     <div class="dhi-meta">
                       <span v-if="mv.code" class="dhi-chip">{{ mv.code }}</span>
                       <span v-if="mv.runtime">{{ mv.runtime }} {{ $t('detail.minute') }}</span>
@@ -1543,6 +1602,10 @@ onBeforeUnmount(() => {
                 <!-- 右栏标题：与非沉浸布局配合，避免右栏只剩按钮、下方留出大片空位 -->
                 <div v-if="state.detailLayout !== 'hero'" class="dd-head">
                   <h2 class="dd-name" :title="mv.title">{{ mv.title || mv.code || $t('detail.untitled') }}</h2>
+                  <div v-if="titleTr" class="dd-tr-title" :title="titleTr">
+                    <span class="badge">{{ $t('detail.metaTranslatedTag') }}</span>
+                    <span class="dd-tr-text">{{ titleTr }}</span>
+                  </div>
                   <div class="dd-sub">
                     <span v-if="mv.code" class="dd-code">{{ mv.display_code || mv.code }}</span>
                     <span v-if="mv.runtime">{{ mv.runtime }} {{ $t('detail.minute') }}</span>
@@ -2009,8 +2072,21 @@ onBeforeUnmount(() => {
               <!-- 简介 -->
               <template v-if="tab === 'info'">
                 <div v-if="!editing">
-                  <p v-if="mv.plot" class="plot">{{ mv.plot }}</p>
-                  <p v-else class="muted">{{ $t('detail.noSynopsis') }}</p>
+                  <div v-if="plotTr" class="plot-tr">
+                    <div class="plot-tr-head">
+                      <span class="badge ok">{{ $t('detail.metaTranslatedTag') }}</span>
+                      <span class="plot-tr-lang">{{ metaTargetLabel }}</span>
+                      <span class="spacer"></span>
+                      <button class="btn tiny ghost" @click="metaTr.showOriginal = !metaTr.showOriginal">
+                        {{ metaTr.showOriginal ? $t('detail.metaShowTr') : $t('detail.metaShowOrig') }}
+                      </button>
+                    </div>
+                    <p class="plot">{{ metaTr.showOriginal ? (mv.plot || '') : plotTr }}</p>
+                  </div>
+                  <template v-else>
+                    <p v-if="mv.plot" class="plot">{{ mv.plot }}</p>
+                    <p v-else class="muted">{{ $t('detail.noSynopsis') }}</p>
+                  </template>
                   <p v-if="mv.plot_source" class="plot-src">
                     {{ mv.plot_source === 'ai-subtitle' ? $t('detail.aiFromSubs') : $t('detail.aiFromMeta') }}
                     <template v-if="mv.ai_plot_at"> · {{ fmtAgo(mv.ai_plot_at) }}</template>
@@ -2029,6 +2105,10 @@ onBeforeUnmount(() => {
                         ✨ {{ ai.plot.loading ? $t('ai.working') : (mv.plot ? $t('ai.plotRewrite') : $t('ai.plotCreate')) }}
                       </button>
                       <button v-else class="btn tiny ghost" @click="openAiWithPlot">{{ $t('ai.openPanel') }}</button>
+                      <button v-if="mv.title || mv.plot" class="btn tiny ghost" :disabled="metaTr.busy"
+                              :title="$t('detail.metaTranslateTip')" @click="runMetaTranslate">
+                        🌐 {{ metaTr.busy ? $t('ai.working') : (hasMetaTr ? $t('detail.metaRetranslate') : $t('detail.metaTranslate')) }}
+                      </button>
                     </div>
                     <p v-if="ai.plot.error" class="aiq-err">{{ ai.plot.error }}</p>
                     <!-- 没字幕时说明依据，别让用户以为 AI 读过片子内容 -->
@@ -2865,6 +2945,14 @@ onBeforeUnmount(() => {
 .plot-src {
   margin: 6px 0 0; font-size: var(--fs-sm); color: var(--c-text-3);
 }
+/* 元数据翻译：标题译文 / 简介译文（原文不动，可切换回原文） */
+.dd-tr-title { display: flex; align-items: baseline; gap: 6px; font-size: var(--fs-sm); color: var(--c-text-2); line-height: 1.5; min-width: 0; }
+.dd-tr-text { overflow-wrap: anywhere; }
+.dhi-tr { margin-top: 2px; font-size: 12px; color: rgba(255, 255, 255, .9); line-height: 1.4; text-shadow: 0 1px 3px rgba(0, 0, 0, .6); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dhi-tr-tag { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 4px; background: rgba(255, 255, 255, .22); font-size: 11px; vertical-align: 1px; }
+.plot-tr { display: flex; flex-direction: column; gap: 6px; }
+.plot-tr-head { display: flex; align-items: center; gap: 6px; }
+.plot-tr-lang { font-size: var(--fs-sm); color: var(--c-text-3); }
 
 /* 详情页轻量 AI：一句话动作 + 就地确认，不进工作台 */
 .aiq { margin-top: var(--sp-3); display: flex; flex-direction: column; gap: 8px; }

@@ -163,6 +163,7 @@ async function play(e) {
         <span v-if="m.embed_sub_zh" class="tag sub embed" :title="$t('flag.embedZh')">内字</span>
         <span v-if="m.uncensored" class="tag unc">无码</span>
         <span v-if="quality" class="tag hd">{{ quality }}</span>
+        <span v-if="m.cold_at" class="tag cold" :title="$t('flag.coldArchived')">{{ $t('flag.coldShort') }}</span>
         <span v-if="m.duration_minutes" class="tag">{{ fmtMin(m.duration_minutes) }}</span>
         <span v-if="srcLabel" class="tag src" :class="m.source_state" :title="srcTitle">
           {{ $t(srcLabel) }}<i v-if="m.site_count" class="src-dot" :class="availDot"></i>
@@ -207,6 +208,7 @@ async function play(e) {
 .bl-tags .tag.src.online { color: var(--c-primary); border-color: var(--c-primary); }
 .bl-tags .tag.src.page { color: var(--c-warn, #d29922); border-color: var(--c-warn, #d29922); }
 .bl-tags .tag.src.empty { color: var(--c-text-3); opacity: .75; }
+.bl-tags .tag.cold { color: var(--c-accent); border-color: var(--c-accent); }
 .src-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
 .src-dot.ok { background: var(--c-success, #3fb950); }
 .src-dot.page { background: var(--c-warn, #d29922); }
