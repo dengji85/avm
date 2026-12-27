@@ -335,6 +335,7 @@ export const getStatsEnhanced = () => get('/stats-enhanced')
 export const getTasteProfile = (year = 0) => get('/stats/taste-profile', { year: year || undefined })
 export const getRecommend = (params = {}) => get('/movies/recommend', params)
 export const getYearInReview = (year) => get('/year-in-review?year=' + encodeURIComponent(year))
+export const getMonthlyReport = (month = '') => get('/stats/monthly-report', { month })
 export const getRankings = (kind = 'watched', limit = 30) => get('/rankings', { kind, limit })
 export const getWatchHistory = (params = {}) => get('/watch-history', params)
 export const getStorage = () => get('/storage')
@@ -343,6 +344,7 @@ export const getHealthCheck = () => get('/health-check')
 export const getSoftwareStorage = () => get('/storage/software')
 export const cleanSoftwareStorage = (targets) => post('/storage/software/clean', { targets })
 export const getDedup = () => get('/dedup')
+export const getPhashDup = (params = {}) => get('/dedup/phash', params)
 export const resolveDedup = (body) => post('/dedup/resolve', body)
 // 劣质片筛查「清理」：只删点名的文件记录，不做同体积推断
 export const deleteDedupFiles = (fileIds, deleteFiles = true) =>
@@ -727,7 +729,8 @@ export const backupCancel = () => post('/backup/cancel', {})
 export const backupDelete = (name) => del(`/backup/${encodeURIComponent(name)}`)
 export const backupDownloadUrl = (name) => `${API}/backup/download/${encodeURIComponent(name)}`
 export const backupInspect = (name) => post('/backup/inspect', { name })
-export const backupRestore = (name, confirm_token) => post('/backup/restore', { name, confirm_token })
+export const backupRestore = (name, confirm_token, scope = 'all') =>
+  post('/backup/restore', { name, confirm_token, scope })
 export const backupImport = (file) => {
   const fd = new FormData()
   fd.append('file', file)
@@ -748,11 +751,29 @@ export const coldState = () => get('/cold/state')
 export const coldCancel = () => post('/cold/cancel', {})
 export const coldBatches = (limit = 30) => get('/cold/batches', { limit })
 export const coldUndo = (batchId) => post(`/cold/undo/${batchId}`, {})
+export const coldStatus = (force = false) => get('/cold/status', { force: force ? 1 : 0 })
+
+/* 屏蔽 / 黑名单规则 */
+export const blacklistList = () => get('/blacklist')
+export const blacklistAdd = (body) => post('/blacklist', body)
+export const blacklistUpdate = (id, body) => put(`/blacklist/${id}`, body)
+export const blacklistDelete = (id) => del(`/blacklist/${id}`)
+
+/* 影片级重复合并与撤销 */
+export const mergeCandidates = () => get('/merge/candidates')
+export const mergeMovie = (sourceId, body) => post(`/movies/${sourceId}/merge`, body)
+export const mergeLogs = (limit = 30) => get('/merge/logs', { limit })
+export const mergeUndo = (logId) => post(`/merge/undo/${logId}`, {})
+
+/* JSON 全量导出 / 智能合并导入 */
+export const dataExport = () => get('/data/export')
+export const dataImport = (body) => post('/data/import', body)
 
 /* ---------------- 全量哈希 / 坏片巡检 / 同内容副本整合 ---------------- */
 export const getHashCheck = () => get('/hashcheck')
 export const integrityState = () => get('/hashcheck/state')
 export const integrityStart = (body = {}) => post('/hashcheck/start', body)
+export const integrityRepair = (body = {}) => post('/hashcheck/repair', body)
 export const integrityCancel = () => post('/hashcheck/cancel', {})
 export const integrityIssues = (params = {}) => get('/hashcheck/issues', params)
 export const integrityResolve = (issueId) => post(`/integrity/issues/${issueId}/resolve`, {})

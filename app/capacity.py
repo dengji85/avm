@@ -259,6 +259,89 @@ def snapshot() -> Dict[str, Any]:
     return {"ok": True, "date": day, "history": list(reversed(history))}
 
 
+_ALERT_FILE = DATA_DIR / "capacity_alert.json"
+
+
+def alert_check() -> Dict[str, Any]:
+    """容量 / 存储根告警：空闲低于阈值或冷盘离线时推送 disk_alert（按卷 / 根去重）。"""
+    from . import notify
+    cfg = load_config()
+    acfg = cfg.get("archive") or {}
+    pct = float(acfg.get("alert_free_pct") or 0)
+    gb = float(acfg.get("alert_free_gb") or 0)
+    if pct <= 0 and gb <= 0:
+        return {"ok": True, "sent": 0, "reason": "disabled"}
+    try:
+        interval_h = float(acfg.get("alert_interval_hours") or 24)
+    except (TypeError, ValueError):
+        interval_h = 24.0
+    now = datetime.now()
+    try:
+        raw = json.loads(_ALERT_FILE.read_text(encoding="utf-8")) if _ALERT_FILE.is_file() else {}
+        last = raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        last = {}
+    ov = overview()
+    sent = 0
+    changed = False
+
+    def due(key: str) -> bool:
+        try:
+            prev = datetime.strptime(str(last.get(key) or ""), "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            prev = 0.0
+        return not (interval_h > 0 and now.timestamp() - prev < interval_h * 3600)
+
+    def mark(key: str) -> None:
+        nonlocal sent, changed
+        last[key] = now.strftime("%Y-%m-%d %H:%M:%S")
+        sent += 1
+        changed = True
+
+    for v in ov.get("volumes") or []:
+        key = str(v.get("key") or "")
+        if not key:
+            continue
+        total = int(v.get("total") or 0)
+        free = int(v.get("free") or 0)
+        reasons: List[str] = []
+        free_pct = free * 100.0 / total if total else 100.0
+        if pct > 0 and total and free_pct < pct:
+            reasons.append("空闲 %.1f%% 低于 %.1f%%" % (free_pct, pct))
+        if gb > 0 and free < gb * 1073741824:
+            reasons.append("空闲 %.1f GB 低于 %.1f GB" % (free / 1073741824.0, gb))
+        if str(v.get("state") or "ok") != "ok":
+            reasons.append("存储根状态异常（%s）" % v.get("state"))
+        if not reasons or not due(key):
+            continue
+        title = "片匣：磁盘空间提醒（%s）" % (v.get("label") or key)
+        body = "；".join(reasons) + "\n可用 %.1f GB / 共 %.1f GB" % (
+            free / 1073741824.0, total / 1073741824.0)
+        notify.event("disk_alert", title, body, key=key)
+        mark(key)
+
+    for r in (ov.get("cold") or {}).get("roots") or []:
+        path = str(r.get("path") or "")
+        state = str(r.get("state") or "")
+        if not path or state == "ok":
+            continue
+        key = "cold:" + path
+        if not due(key):
+            continue
+        reason = str(r.get("reason") or state)
+        notify.event("disk_alert", "片匣：冷盘不可用（%s）" % path,
+                     "冷归档根目录当前不可用：%s\n依赖它的冷归档影片暂时不能播放或回迁。" % reason,
+                     key=key)
+        mark(key)
+
+    if changed:
+        try:
+            _ALERT_FILE.write_text(json.dumps(last, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    return {"ok": True, "sent": sent}
+
+
 def schedule_should_run() -> bool:
     """每日定时快照判断：按 archive.snapshot_hour（默认 3 点），同小时只跑一次。"""
     try:

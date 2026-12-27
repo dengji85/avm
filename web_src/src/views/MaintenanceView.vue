@@ -15,6 +15,9 @@ import OrganizeTab from './maintenance/OrganizeTab.vue'
 import ArchiveTab from './maintenance/ArchiveTab.vue'
 import IntegrityTab from './maintenance/IntegrityTab.vue'
 import TrashTab from './maintenance/TrashTab.vue'
+import BlacklistTab from './maintenance/BlacklistTab.vue'
+import MergeTab from './maintenance/MergeTab.vue'
+import DataExchangeTab from './maintenance/DataExchangeTab.vue'
 
 // 维护中心导航：左侧竖排固定列出全部入口，直接绑定 state.maintTab。
 // 体检 = 只读诊断，工具 = 一次性动作；全部平铺可见，不折页签、不做下拉
@@ -35,6 +38,9 @@ const TOOL_TABS = [
   { id: 'subtitle', label: 'maint.subtitle', icon: '💬' },
   { id: 'export', label: 'maint.export', icon: '⤓' },
   { id: 'trash', label: 'maint.trashTab', icon: '🗑' },
+  { id: 'blacklist', label: 'maint.blacklistTab', icon: '🚫' },
+  { id: 'merge', label: 'maint.mergeTab', icon: '🧩' },
+  { id: 'data', label: 'maint.dataTab', icon: '📦' },
 ]
 
 const setTab = (id) => { state.maintTab = id }
@@ -90,6 +96,9 @@ const setTab = (id) => { state.maintTab = id }
         <OrganizeTab v-show="state.maintTab === 'organize'" />
         <ArchiveTab v-show="state.maintTab === 'archive'" />
         <TrashTab v-show="state.maintTab === 'trash'" />
+        <BlacklistTab v-show="state.maintTab === 'blacklist'" />
+        <MergeTab v-show="state.maintTab === 'merge'" />
+        <DataExchangeTab v-show="state.maintTab === 'data'" />
       </div>
     </div>
   </section>

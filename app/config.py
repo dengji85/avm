@@ -498,6 +498,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "site_cooldown_fails": 3,
         "site_cooldown_minutes": 120,
     },
+    # Torznab 资源候选：Prowlarr / Jackett 的标准搜索接口（可选；只展示候选，不代下载）
+    "torznab": {
+        "enabled": False,
+        "url": "",
+        "api_key": "",
+        "categories": "",
+        "limit": 10,
+        "timeout": 8,
+    },
     "ui": {
         "page_size": 60,
         # 开机自启（仅 Windows 打包版可用；托盘在打包版固定启用，不再提供开关）
@@ -535,12 +544,30 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "backup": {
         "auto": {"enabled": False, "cron": "0 3 * * *", "keep": 7},
         "destinations": [],
+        # 是否把访问令牌 / API Key / 站点 Cookie 原样打进备份包（默认否：
+        # 凭据文件不打进包，config.json 里的密钥字段脱敏成 ***，恢复时保留本机现有值）
+        "include_secrets": False,
     },
     # 容量与冷归档：cold_roots 记冷盘根目录（容量视图与离线自检用），
     # snapshot_hour 为每日记录容量快照的小时（-1 = 关闭）。
     "archive": {
         "cold_roots": [],
         "snapshot_hour": 3,
+        # 自动冷归档（默认关闭）：按 cron 把规则命中的候选片迁到 target_root（空则用 cold_roots[0]）
+        "auto": {
+            "enabled": False,
+            "cron": "0 4 * * *",
+            "target_root": "",
+            "mode": "move",
+            "days_since_watch": 30,
+            "min_rating": 0,
+            "min_size_mb": 0,
+            "limit": 50,
+        },
+        # 容量告警：卷空闲低于阈值（百分比 / GB，0 = 关闭）或存储根离线时推 disk_alert
+        "alert_free_pct": 0,
+        "alert_free_gb": 0,
+        "alert_interval_hours": 24,
     },
     # 全量哈希与坏片巡检：enabled 默认关（避免无 ffmpeg 时全库扫描），
     # mode=verify 对比已有基线发现静默损坏，full 顺便跑 ffprobe 容器探测。
@@ -573,6 +600,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "write_nfo": True,
         "write_cover": True,
         "write_fanart": True,
+        # 是否把精彩时刻标记写入 NFO 的 <chapters>。章节是跳转点、标记是区间，
+        # 语义不同且会改变外部播放器的章节列表，因此默认关闭，由用户显式开启。
+        "markers_as_chapters": False,
         # numbered = <视频名>-poster.jpg（默认；同目录多部影片不会互相覆盖）
         # plain    = poster.jpg（文件夹型媒体库更贴近 Kodi 推荐）
         "image_naming": "numbered",
@@ -958,6 +988,9 @@ def public_config(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
         for s in (subtitles.get("custom_sources") or []):
             if isinstance(s, dict):
                 s.pop("headers", None)
+    torznab = data.get("torznab")
+    if isinstance(torznab, dict):
+        torznab["has_key"] = bool(torznab.pop("api_key", None))
     # 通知渠道里 url / token / key 都是凭据（webhook 地址带 key），走专用接口脱敏
     notify = data.get("notify")
     if isinstance(notify, dict):

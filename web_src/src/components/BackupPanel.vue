@@ -17,6 +17,8 @@ const job = reactive({ running: false, percent: 0, message: '', phase: '' })
 
 const inspected = ref(null)
 const restoreBusy = ref(false)
+const restoreScope = ref('all')
+const includeSecrets = ref(false)
 const cronPreview = ref([])
 
 const dests = ref([])
@@ -47,6 +49,7 @@ async function load() {
     Object.assign(schedule, b.schedule || {})
     Object.assign(job, b.job || {})
     dests.value = ((c.backup || {}).destinations || []).map((d) => ({ ...d }))
+    includeSecrets.value = !!(c.backup || {}).include_secrets
     if (running.value) startPoll()
   } catch (e) {
     toast(e.message, 'err')
@@ -77,7 +80,7 @@ function stopPoll() {
 async function doStart() {
   try {
     busy.value = true
-    await backupStart({})
+    await backupStart({ include_secrets: !!includeSecrets.value })
     toast(t('settings.bkStarted'), 'ok')
     await load()
     startPoll()
@@ -105,6 +108,7 @@ async function doDelete(name) {
 async function doInspect(name) {
   try {
     inspected.value = await backupInspect(name)
+    restoreScope.value = 'all'
   } catch (e) {
     inspected.value = null
     toast(e.message, 'err')
@@ -119,6 +123,7 @@ async function onUpload(ev) {
     busy.value = true
     const info = await backupImport(file)
     inspected.value = info
+    restoreScope.value = 'all'
     toast(t('settings.bkImported'), 'ok')
     await load()
   } catch (e) { toast(e.message, 'err') } finally { busy.value = false }
@@ -132,7 +137,7 @@ async function doRestore() {
   if (!ok) return
   try {
     restoreBusy.value = true
-    const res = await backupRestore(info.name, info.confirm_token)
+    const res = await backupRestore(info.name, info.confirm_token, restoreScope.value)
     toast(res.message || t('settings.bkRestored'), 'ok')
     inspected.value = null
     await load()
@@ -241,6 +246,11 @@ onBeforeUnmount(stopPoll)
           <button class="btn tiny ghost" :disabled="busy || running" @click="load">{{ $t('settings.bkRefresh') }}</button>
           <span v-if="schedule.last_run" class="hint">{{ $t('settings.bkLastRun') }}：{{ schedule.last_run }}</span>
         </div>
+        <label class="hstack bk-secret-opt" :title="$t('settings.bkIncludeSecretsHint')">
+          <input type="checkbox" v-model="includeSecrets" :disabled="busy || running" />
+          <span>{{ $t('settings.bkIncludeSecrets') }}</span>
+          <span class="hint">{{ $t('settings.bkIncludeSecretsHint') }}</span>
+        </label>
         <div v-if="running" class="bk-progress">
           <div class="bk-bar"><div class="bk-bar-in" :style="{ width: pct + '%' }"></div></div>
           <span class="hint">{{ job.message }} · {{ pct }}%</span>
@@ -298,6 +308,25 @@ onBeforeUnmount(stopPoll)
             <template v-if="inspected.db_tables && inspected.db_tables.movies !== undefined">
               · {{ $t('settings.bkMovies') }}：{{ inspected.db_tables.movies }}
             </template>
+          </div>
+          <div v-if="inspected.compare" class="hint">
+            {{ $t('settings.bkDiffMovies', { a: inspected.compare.movies.backup, b: inspected.compare.movies.current }) }}
+            · {{ $t('settings.bkDiffFiles', { a: inspected.compare.files.backup, b: inspected.compare.files.current }) }}
+            · {{ (inspected.compare.config_changed || []).length
+              ? $t('settings.bkDiffConfig', { keys: (inspected.compare.config_changed || []).join('、') })
+              : $t('settings.bkDiffConfigNone') }}
+          </div>
+          <p class="hint" :class="{ 'bk-warn': inspected.secrets_included }">
+            {{ inspected.secrets_included ? $t('settings.bkSecretsIncluded') : $t('settings.bkSecretsExcluded') }}
+          </p>
+          <div class="hstack wrap bk-scope-row">
+            <label>{{ $t('settings.bkRestoreScope') }}</label>
+            <select v-model="restoreScope" class="inp" style="max-width:260px">
+              <option value="all">{{ $t('settings.bkScopeAll') }}</option>
+              <option value="db">{{ $t('settings.bkScopeDb') }}</option>
+              <option value="config">{{ $t('settings.bkScopeConfig') }}</option>
+              <option value="assets">{{ $t('settings.bkScopeAssets') }}</option>
+            </select>
           </div>
         </div>
       </div>
@@ -389,6 +418,8 @@ onBeforeUnmount(stopPoll)
 
 <style scoped>
 .bk-ops { gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.bk-secret-opt { gap: 6px; font-size: var(--fs-sm); margin-bottom: 8px; cursor: pointer; flex-wrap: wrap; }
+.bk-scope-row { gap: 8px; align-items: center; margin-top: 6px; }
 .bk-upload { position: relative; overflow: hidden; cursor: pointer; }
 .bk-upload input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .bk-progress { display: flex; flex-direction: column; gap: 5px; margin: 8px 0 14px; }

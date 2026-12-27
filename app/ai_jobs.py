@@ -310,7 +310,7 @@ def retry_batch(batch_id: str, overrides: Optional[Dict[str, Any]] = None) -> Di
     for k, v in (overrides or {}).items():
         if v not in (None, ""):
             params[k] = v
-    payload = {k: params[k] for k in ("target", "bilingual") if k in params}
+    payload = {k: params[k] for k in ("target", "bilingual", "force") if k in params}
     new_id, ids = submit(batch["kind"], [{"movie_id": int(r["movie_id"])} for r in rows],
                          payload=payload, meta=params)
     with db() as conn:

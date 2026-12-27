@@ -428,6 +428,7 @@ def _tool_ai_job_plan(conn, args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
             from_batch=str(args.get("from_batch") or ""),
             budget=int(args.get("budget") or 0),
             concurrency=int(args.get("concurrency") or 0),
+            force=bool(args.get("force")),
             reason=str(args.get("reason") or ""),
             session_id=ctx.get("session_id") or "")
     except Exception as exc:  # noqa: BLE001
@@ -871,10 +872,12 @@ TOOLS: List[Dict[str, Any]] = [
                                   "description": "translate: untranslated/all_subtitled/failed/ids/latest/filters；"
                                                  "plot: no_plot/from_meta/failed/ids/latest/filters；"
                                                  "tags: no_ai_tags/ids/latest/filters；"
-                                                 "meta: no_translation/ids/latest/filters"},
+                                                 "meta: no_translation/stale/ids/latest/filters"},
                         "filters": {"type": "object"},
                         "limit": {"type": "integer"},
                         "target": {"type": "string"},
+                        "force": {"type": "boolean",
+                                  "description": "meta 任务强制重译（忽略已有译文，含同语言）"},
                         "ids": {"type": "array", "items": {"type": "integer"}},
                         "from_batch": {"type": "string"},
                         "budget": {"type": "integer"},

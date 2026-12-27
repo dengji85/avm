@@ -257,9 +257,22 @@ def render_title(movie: Dict[str, Any], mode: str = "default",
     return title or code
 
 
+def _chapter_time(seconds: Any) -> str:
+    """章节时间格式 HH:MM:SS.mmm（秒 -> 毫秒四舍五入，避免浮点尾巴）。"""
+    try:
+        total_ms = max(0, int(round(float(seconds or 0) * 1000)))
+    except (TypeError, ValueError):
+        total_ms = 0
+    h, rem = divmod(total_ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return "%02d:%02d:%02d.%03d" % (h, m, s, ms)
+
+
 def build_nfo_root(movie: Dict[str, Any], poster: str = "", fanart: str = "",
                    rating_field: str = "userrating", title_mode: str = "default",
-                   title_template: str = "{title}") -> ET.Element:
+                   title_template: str = "{title}",
+                   chapters: Optional[List[Dict[str, Any]]] = None) -> ET.Element:
     """把影片记录构造成 Kodi/Emby 风格 ``<movie>`` 元素。
 
     poster / fanart 传**相对文件名**（如 ``ABC-123-poster.jpg``），不要传绝对路径
@@ -324,6 +337,25 @@ def build_nfo_root(movie: Dict[str, Any], poster: str = "", fanart: str = "",
             ET.SubElement(art, "poster").text = str(poster)
         if fanart:
             ET.SubElement(art, "fanart").text = str(fanart)
+
+    valid = []
+    if chapters:
+        for idx, mk in enumerate(chapters, 1):
+            try:
+                st = float(mk.get("start", mk.get("start_sec")) or 0)
+                en = float(mk.get("end", mk.get("end_sec")) or 0)
+            except (TypeError, ValueError):
+                continue
+            if en <= st:
+                continue
+            valid.append((st, en, str(mk.get("label") or "").strip() or ("Chapter %d" % idx)))
+    if valid:
+        chs = ET.SubElement(root, "chapters")
+        for st, en, title in sorted(valid, key=lambda x: x[0]):
+            ch = ET.SubElement(chs, "chapter")
+            ET.SubElement(ch, "start").text = _chapter_time(st)
+            ET.SubElement(ch, "end").text = _chapter_time(en)
+            ET.SubElement(ch, "title").text = title
 
     return root
 
@@ -399,6 +431,14 @@ def merge_into(existing: ET.Element, fresh: ET.Element) -> ET.Element:
             for slot in list(new_child):
                 if slot.tag not in have and (slot.text or "").strip():
                     old.append(slot)
+            continue
+        # chapters：只有当新数据里有章节（用户开启了标记导出章节）时才整段替换，
+        # 否则保留已有 NFO 的章节，不会被空值抹掉。
+        if new_child.tag == "chapters":
+            if len(new_child):
+                existing.remove(old)
+                existing.append(new_child)
+                index[key] = new_child
             continue
         # 已有值为空才补，非空一律不动（尊重用户的既有整理）
         if not (old.text or "").strip() and (new_child.text or "").strip():

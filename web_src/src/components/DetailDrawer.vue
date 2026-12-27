@@ -12,6 +12,8 @@ import {
   movieSources, setPrimarySource, deleteSource, addMovieSource,
   toggleSource, checkSource, refreshSource, probeSource,
   movieMarkers, updateMovieMarker, deleteMovieMarker, metaTranslate,
+  coldRestorePlan, coldStart, coldState,
+  integrityStart, integrityState,
   subTargets, subTargetFromLibrary,
 } from '../api.js'
 import SubtitleSummary from './SubtitleSummary.vue'
@@ -21,7 +23,7 @@ import {
   toast, confirmDialog, copyText, coverFallback, avatarFallback, fmtSize, fmtDuration,
   fmtDate, fmtAgo, qualityTag, isLocalHost,
 } from '../utils.js'
-import { t, useI18n } from '../i18n/index.js'
+import { t, contentLang } from '../i18n/index.js'
 import { useTasks } from '../composables/useTasks.js'
 import { aiWorkspace as ws } from '../composables/aiWorkspace.js'
 
@@ -463,14 +465,8 @@ const id = computed(() => state.currentId)
 
 /* 元数据翻译：标题 / 简介的 AI 译文由后端按「影片 + 语言 + 字段」缓存并校验源文本；
    这里只负责取当前界面语言对应的译文、发起翻译请求；原文（mv.title / mv.plot）不改 */
-const { lang: uiLang } = useI18n()
 const metaTr = reactive({ busy: false, showOriginal: false })
-const metaTarget = computed(() => {
-  const code = String(uiLang.value || 'zh-CN')
-  if (code === 'zh-TW') return 'zh-Hant'
-  if (code === 'en') return 'en'
-  return 'zh-Hans'
-})
+const metaTarget = computed(() => contentLang())
 const metaTargetLabel = computed(() => ({
   'zh-Hans': t('detail.aiTargetHans'),
   'zh-Hant': t('detail.aiTargetHant'),
@@ -492,12 +488,16 @@ const plotTr = computed(() => {
 const hasMetaTr = computed(() => !!(titleTr.value || plotTr.value))
 watch(metaTarget, () => { metaTr.showOriginal = false })
 
-async function runMetaTranslate() {
+async function runMetaTranslate(force = false) {
   if (!id.value || metaTr.busy) return
+  if (!ai.ready) {
+    toast(t('detail.metaNeedAi'), 'err')
+    return
+  }
   metaTr.busy = true
   try {
     const target = metaTarget.value
-    const r = await metaTranslate(id.value, { target })
+    const r = await metaTranslate(id.value, { target, force: !!force })
     if (mv.value) {
       const cur = ((mv.value.translations || {})[target]) || {}
       const next = { ...cur }
@@ -512,6 +512,55 @@ async function runMetaTranslate() {
     toast(e.message, 'err')
   } finally {
     metaTr.busy = false
+  }
+}
+
+/* 冷归档单部回迁：生成回迁计划 → 启动 → 轮询进度 → 刷新影片信息 */
+const coldBusy = ref(false)
+async function restoreCold() {
+  if (!id.value || coldBusy.value) return
+  coldBusy.value = true
+  try {
+    const plan = await coldRestorePlan({ movie_ids: [id.value], mode: 'move' })
+    await coldStart(plan.token)
+    for (let i = 0; i < 600; i++) {
+      await new Promise((r) => setTimeout(r, 800))
+      const st = await coldState()
+      if (!st.running) {
+        if (st.error) toast(st.error, 'err')
+        else toast(st.message || t('detail.coldRestored'), 'ok')
+        break
+      }
+    }
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    coldBusy.value = false
+    await reloadMeta()
+  }
+}
+
+/* 按片巡检：只校验本片本地文件（同一任务状态，轮询到结束） */
+const fileCheckBusy = ref(false)
+async function runFileCheck() {
+  if (!id.value || fileCheckBusy.value) return
+  fileCheckBusy.value = true
+  try {
+    await integrityStart({ action: 'verify', movie_ids: [id.value] })
+    for (let i = 0; i < 600; i++) {
+      await new Promise((r) => setTimeout(r, 800))
+      const st = await integrityState()
+      if (!st.running) {
+        if (st.phase === 'error') toast(st.error || st.message || t('detail.checkFilesFail'), 'err')
+        else toast(st.message || t('detail.checkFilesDone'), 'ok')
+        break
+      }
+    }
+    await reloadMeta()
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    fileCheckBusy.value = false
   }
 }
 
@@ -2072,6 +2121,15 @@ onBeforeUnmount(() => {
               <!-- 简介 -->
               <template v-if="tab === 'info'">
                 <div v-if="!editing">
+                  <div v-if="mv.cold_at" class="cold-box" :class="{ off: mv.cold_offline }">
+                    <span class="cold-box-label">{{ $t('detail.coldArchivedAt', { t: mv.cold_at }) }}</span>
+                    <span class="hint ellipsis cold-box-root" :title="mv.cold_root">{{ mv.cold_root }}</span>
+                    <span v-if="mv.cold_offline" class="badge err">{{ $t('detail.coldOffline') }}</span>
+                    <span class="spacer"></span>
+                    <button class="btn tiny ghost" :disabled="coldBusy" @click="restoreCold">
+                      {{ coldBusy ? $t('ai.working') : $t('detail.coldRestore') }}
+                    </button>
+                  </div>
                   <div v-if="plotTr" class="plot-tr">
                     <div class="plot-tr-head">
                       <span class="badge ok">{{ $t('detail.metaTranslatedTag') }}</span>
@@ -2094,6 +2152,19 @@ onBeforeUnmount(() => {
                   </p>
                   <div v-if="mv.note" class="note-box"><b>{{ $t('detail.note') }}</b><p>{{ mv.note }}</p></div>
 
+                  <!-- 元数据翻译：不依赖 AI 开关也显示入口（未启用 AI 时提示去配置） -->
+                  <div v-if="mv.title || mv.plot" class="hstack wrap meta-tr-bar">
+                    <button class="btn tiny ghost" :disabled="metaTr.busy"
+                            :title="$t('detail.metaTranslateTip')" @click="runMetaTranslate(hasMetaTr)">
+                      🌐 {{ metaTr.busy ? $t('ai.working') : (hasMetaTr ? $t('detail.metaRetranslate') : $t('detail.metaTranslate')) }}
+                    </button>
+                    <span v-if="!ai.ready" class="hint">{{ $t('detail.metaNeedAi') }}</span>
+                    <button v-if="(mv.files || []).length && !mv.cold_at" class="btn tiny ghost"
+                            :disabled="fileCheckBusy" :title="$t('detail.checkFilesTip')" @click="runFileCheck">
+                      {{ fileCheckBusy ? $t('ai.working') : $t('detail.checkFiles') }}
+                    </button>
+                  </div>
+
                   <!-- AI 快捷：写简介（就地生成、对照确认才写库）；问剧情要字幕 -->
                   <div v-if="ai.ready" class="aiq">
                     <!-- 写简介不强制要字幕：没字幕时后端按标题/演员/系列等元数据兜底，
@@ -2105,10 +2176,6 @@ onBeforeUnmount(() => {
                         ✨ {{ ai.plot.loading ? $t('ai.working') : (mv.plot ? $t('ai.plotRewrite') : $t('ai.plotCreate')) }}
                       </button>
                       <button v-else class="btn tiny ghost" @click="openAiWithPlot">{{ $t('ai.openPanel') }}</button>
-                      <button v-if="mv.title || mv.plot" class="btn tiny ghost" :disabled="metaTr.busy"
-                              :title="$t('detail.metaTranslateTip')" @click="runMetaTranslate">
-                        🌐 {{ metaTr.busy ? $t('ai.working') : (hasMetaTr ? $t('detail.metaRetranslate') : $t('detail.metaTranslate')) }}
-                      </button>
                     </div>
                     <p v-if="ai.plot.error" class="aiq-err">{{ ai.plot.error }}</p>
                     <!-- 没字幕时说明依据，别让用户以为 AI 读过片子内容 -->
@@ -2953,6 +3020,11 @@ onBeforeUnmount(() => {
 .plot-tr { display: flex; flex-direction: column; gap: 6px; }
 .plot-tr-head { display: flex; align-items: center; gap: 6px; }
 .plot-tr-lang { font-size: var(--fs-sm); color: var(--c-text-3); }
+.meta-tr-bar { margin-top: 8px; align-items: center; }
+/* 冷归档提示条：离线时描红，并保留单部回迁入口（离线时点击会由后端给出原因） */
+.cold-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--c-line); border-radius: 8px; background: var(--c-surface-2); font-size: var(--fs-sm); }
+.cold-box.off { border-color: var(--c-err, #f85149); }
+.cold-box-root { min-width: 0; flex: 1; }
 
 /* 详情页轻量 AI：一句话动作 + 就地确认，不进工作台 */
 .aiq { margin-top: var(--sp-3); display: flex; flex-direction: column; gap: 8px; }

@@ -409,7 +409,7 @@ _JOB_CHARS = {"translate": 8000, "plot": 6000, "tags": 1500, "meta": 1200}
 def plan_ai_job(kind: str, scope: str, *, filters: Optional[Dict[str, Any]] = None,
                 limit: int = 200, target: str = "zh-Hans", ids: Optional[List[int]] = None,
                 from_batch: str = "", budget: int = 0, concurrency: int = 0,
-                reason: str = "", session_id: str = "") -> Dict[str, Any]:
+                force: bool = False, reason: str = "", session_id: str = "") -> Dict[str, Any]:
     """生成批量任务草稿：只估算，不提交。"""
     kind = str(kind or "").strip()
     if kind not in ai_job_scope.SCOPES:
@@ -417,6 +417,7 @@ def plan_ai_job(kind: str, scope: str, *, filters: Optional[Dict[str, Any]] = No
     payload = {
         "kind": kind, "scope": scope, "filters": filters or {}, "limit": limit,
         "target": target, "ids": ids or [], "from_batch": from_batch,
+        "force": bool(force),
     }
     try:
         movie_ids = ai_job_scope.scope_ids(kind, payload)
@@ -447,6 +448,7 @@ def plan_ai_job(kind: str, scope: str, *, filters: Optional[Dict[str, Any]] = No
         "kind": kind, "scope": scope, "filters": filters or {}, "limit": len(movie_ids),
         "target": target, "ids": movie_ids, "from_batch": from_batch,
         "budget": effective_budget, "concurrency": int(concurrency or 0),
+        "force": bool(force),
     }
     return create_action(
         kind="ai_job",
@@ -473,7 +475,8 @@ def _apply_ai_job(row: Dict[str, Any]) -> Dict[str, Any]:
     if not kind or not ids:
         raise ActionError("草稿缺少可提交的影片范围")
     items = [{"movie_id": i} for i in ids[:500]]
-    payload = {"target": str(patch.get("target") or "zh-Hans")}
+    payload = {"target": str(patch.get("target") or "zh-Hans"),
+               "force": bool(patch.get("force"))}
     batch_id, job_ids = ai_jobs.submit(
         kind, items, payload=payload,
         meta={"scope": str(patch.get("scope") or ""), "filters": patch.get("filters") or {},

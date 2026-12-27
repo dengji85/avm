@@ -16,7 +16,7 @@ SCOPES: Dict[str, List[str]] = {
     "translate": ["untranslated", "all_subtitled", "failed", "ids", "latest", "filters"],
     "plot": ["no_plot", "from_meta", "failed", "ids", "latest", "filters"],
     "tags": ["no_ai_tags", "ids", "latest", "filters"],
-    "meta": ["no_translation", "ids", "latest", "filters"],
+    "meta": ["no_translation", "stale", "ids", "latest", "filters"],
 }
 
 
@@ -129,6 +129,10 @@ def scope_ids(kind: str, payload: Dict[str, Any]) -> List[int]:
             clauses.append("NOT EXISTS(SELECT 1 FROM movie_translations t "
                            "WHERE t.movie_id = m.id AND t.lang = ?)")
             args.append(target)
+        elif scope == "stale":
+            # 未翻译 + 原文改过（旧缓存哈希对不上）：逐片比对哈希在 Python 侧做
+            clauses.append("(COALESCE(TRIM(m.title), '') <> '' OR "
+                           "COALESCE(TRIM(m.plot), '') <> '')")
 
     f_clauses, f_args = filter_clauses(payload.get("filters") or {})
     clauses.extend(f_clauses)
@@ -145,10 +149,18 @@ def scope_ids(kind: str, payload: Dict[str, Any]) -> List[int]:
     # 翻译 / 简介跑起来只会失败，白白消耗额度。
     clauses.append("COALESCE(m.archived_at,'') = ''")
 
-    sql = "SELECT m.id FROM movies m"
-    if clauses:
-        sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY m.id DESC LIMIT ?"
     with db() as conn:
+        if kind == "meta" and scope == "stale":
+            sql = "SELECT m.id, m.title, m.original_title, m.plot FROM movies m"
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY m.id DESC LIMIT ?"
+            # 先多取一批候选再按源文本哈希过滤，避免刚改过标题的旧片被 LIMIT 截掉
+            rows = query_all(conn, sql, tuple(args) + (max(n * 4, 2000),))
+            return meta_translate.stale_ids(conn, rows, target)[:n]
+        sql = "SELECT m.id FROM movies m"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY m.id DESC LIMIT ?"
         rows = query_all(conn, sql, tuple(args) + (n,))
     return [int(r["id"]) for r in rows]

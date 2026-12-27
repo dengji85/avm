@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
 import { state } from '../../state.js'
-import { getStorage, getIntegrity, getHealthCheck, getDedup, resolveDedup, deleteDedupFiles, getQuality, sniffCovers, getSoftwareStorage, cleanSoftwareStorage, checkMissing, storageRoots, getOrphans, cleanOrphans, normalizeGenres } from '../../api.js'
+import { getStorage, getIntegrity, getHealthCheck, getDedup, getPhashDup, resolveDedup, deleteDedupFiles, getQuality, sniffCovers, getSoftwareStorage, cleanSoftwareStorage, checkMissing, storageRoots, getOrphans, cleanOrphans, normalizeGenres, coverThumbUrl } from '../../api.js'
 import { toast, confirmDialog, fmtSize } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 import PageHead from '../../components/PageHead.vue'
@@ -139,6 +139,16 @@ async function loadRoots() {
   } catch (e) { rootStates.value = [] }
 }
 async function runDedup() { dedupLoading.value = true; try { dedup.value = await getDedup(); toast(t('maint.detectDone'), 'ok') } catch (e) { toast(e.message, 'err') } finally { dedupLoading.value = false } }
+/* 封面感知哈希（pHash）查重：首次会为缺指纹的封面算哈希，结果缓存在库里 */
+const phash = ref(null)
+const phashLoading = ref(false)
+const phashThreshold = ref(10)
+async function runPhash() {
+  phashLoading.value = true
+  try {
+    phash.value = await getPhashDup({ threshold: phashThreshold.value })
+  } catch (e) { toast(e.message, 'err') } finally { phashLoading.value = false }
+}
 async function runQuality() { qualityLoading.value = true; try { quality.value = await getQuality(); toast(t('maint.qualityDone'), 'ok') } catch (e) { toast(e.message, 'err') } finally { qualityLoading.value = false } }
 
 /* 清理结果统一提示：删除失败的文件后端会保留记录，别只报「已清理 N 个」 */
@@ -501,6 +511,47 @@ onMounted(() => { load(); loadSoftware(); loadRoots(); loadOrphans() })
       </div>
     </div>
 
+    <!-- 封面指纹查重 -->
+    <div class="panel">
+      <div class="panel-head">
+        {{ $t('maint.phashTitle') }}
+        <span class="sub">{{ $t('maint.phashSub') }}</span>
+        <div class="spacer"></div>
+        <select v-model.number="phashThreshold" class="sel sm ph-thr" @change="runPhash()">
+          <option :value="6">{{ $t('maint.phashStrict') }}</option>
+          <option :value="10">{{ $t('maint.phashNormal') }}</option>
+          <option :value="14">{{ $t('maint.phashLoose') }}</option>
+        </select>
+        <button class="btn tiny" :disabled="phashLoading" @click="runPhash()">
+          {{ phashLoading ? $t('maint.checking') : (phash ? $t('maint.rerunDetect') : $t('maint.phashDetect')) }}
+        </button>
+      </div>
+      <div class="panel-body">
+        <p class="muted sm ph-hint">{{ $t('maint.phashHint') }}</p>
+        <div v-if="!phash && !phashLoading" class="empty compact"><div class="desc">{{ $t('maint.phashClick') }}</div></div>
+        <div v-else-if="phashLoading" class="empty compact"><span class="spinner large"></span></div>
+        <template v-else>
+          <div class="dd-h">
+            {{ $t('maint.phashResult', { g: phash.count || 0, n: phash.hashed || 0 }) }}
+          </div>
+          <p v-if="!(phash.groups || []).length" class="muted sm">{{ $t('maint.phashNone') }}</p>
+          <div v-for="(g, gi) in phash.groups || []" :key="g.key || gi" class="dd-group">
+            <div class="dg-head">{{ $t('maint.phashGroupHead', { n: g.items.length, d: g.distance }) }}</div>
+            <div class="ph-list">
+              <button v-for="mv in g.items" :key="mv.id" class="ph-card" @click="state.currentId = mv.id">
+                <img :src="coverThumbUrl(mv.id)" alt="" loading="lazy" @error="$event.target.style.display='none'" />
+                <b class="badge code">{{ mv.code || ('#' + mv.id) }}</b>
+                <span class="ellipsis" :title="mv.title">{{ mv.title }}</span>
+              </button>
+            </div>
+          </div>
+          <p v-if="phash.missing || phash.failed" class="muted sm">
+            {{ $t('maint.phashSkipped', { m: phash.missing || 0, f: phash.failed || 0 }) }}
+          </p>
+        </template>
+      </div>
+    </div>
+
     <!-- 孤儿数据 -->
     <div class="panel">
       <div class="panel-head">
@@ -653,6 +704,20 @@ onMounted(() => { load(); loadSoftware(); loadRoots(); loadOrphans() })
 .dg-head { padding: var(--sp-2) var(--sp-3); background: var(--c-surface-2); font-size: var(--fs-sm); display: flex; align-items: center; gap: var(--sp-2); }
 .dg-file { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border-top: 1px solid var(--c-line); font-size: var(--fs-sm); }
 .dg-file.recommended { background: var(--c-primary-soft); }
+/* 封面指纹查重 */
+.ph-thr { max-width: 120px; }
+.ph-hint { margin: 0 0 var(--sp-2); }
+.ph-list { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); }
+.ph-card {
+  display: flex; flex-direction: column; gap: 3px; width: 150px;
+  padding: 0 0 6px; border: 1px solid var(--c-line); border-radius: var(--r-sm);
+  background: var(--c-surface); color: var(--c-text); cursor: pointer; text-align: left;
+  overflow: hidden; font-size: var(--fs-xs);
+}
+.ph-card:hover { border-color: var(--c-primary); }
+.ph-card img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; display: block; background: var(--c-surface-2); }
+.ph-card .badge, .ph-card span { margin: 0 6px; }
+.ph-card span { color: var(--c-text-3); }
 .dg-path { flex: 1; min-width: 0; color: var(--c-text-2); font-family: 'JetBrains Mono', monospace; font-size: var(--fs-xs); }
 .sm { font-size: var(--fs-sm); }
 .q-item { gap: var(--sp-2); } .q-title { flex: 1; min-width: 0; color: var(--c-text-2); font-size: var(--fs-sm); } .q-size { font-family: 'JetBrains Mono', monospace; font-size: var(--fs-xs); color: var(--c-text-3); }

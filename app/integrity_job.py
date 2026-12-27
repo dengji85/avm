@@ -118,7 +118,8 @@ def resolve_issue(issue_id: int) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------ 哈希与探测
 
-def _file_rows(conn, file_ids: Optional[Iterable[int]] = None) -> List[Dict[str, Any]]:
+def _file_rows(conn, file_ids: Optional[Iterable[int]] = None,
+               movie_ids: Optional[Iterable[int]] = None) -> List[Dict[str, Any]]:
     sql = (
         "SELECT f.id, f.movie_id, f.path, f.size, f.full_hash, f.hash_state, f.hash_at, "
         "f.probe_state, f.probe_note, f.probe_at, "
@@ -134,6 +135,12 @@ def _file_rows(conn, file_ids: Optional[Iterable[int]] = None) -> List[Dict[str,
             return []
         sql += " AND f.id IN (" + ",".join("?" for _ in ids) + ")"
         params.extend(ids)
+    if movie_ids is not None:
+        mids = [int(x) for x in movie_ids if str(x).isdigit()]
+        if not mids:
+            return []
+        sql += " AND f.movie_id IN (" + ",".join("?" for _ in mids) + ")"
+        params.extend(mids)
     sql += " ORDER BY f.id"
     return [dict(r) for r in conn.execute(sql, params)]
 
@@ -209,10 +216,11 @@ def _decode_file(path: str) -> Tuple[str, str]:
 
 
 def start(action: str = "full", file_ids: Optional[List[int]] = None,
-          force: bool = False) -> Dict[str, Any]:
+          force: bool = False, movie_ids: Optional[List[int]] = None) -> Dict[str, Any]:
     """启动巡检；已在跑时返回当前进度（幂等）。
 
     force=True 且 action='hash' 时重建基线（用于用户合法替换文件后解除 mismatch）。
+    movie_ids 非空时只巡检这些影片的本地文件（按片巡检）。
     """
     if action not in ACTIONS:
         raise ValueError("不支持的巡检方式：%s" % action)
@@ -230,17 +238,21 @@ def start(action: str = "full", file_ids: Optional[List[int]] = None,
             "done_count": 0, "freed_bytes": 0, "failed": 0,
         })
     try:
-        submit_long(_run, action, file_ids, bool(force))
+        submit_long(_run, action, file_ids, bool(force), movie_ids)
     except Exception:
         _OP_LOCK.release()
         raise
     return state()
 
 
-def _run(action: str, file_ids: Optional[List[int]], force: bool = False) -> None:
+def _run(action: str, file_ids: Optional[List[int]], force: bool = False,
+         movie_ids: Optional[List[int]] = None) -> None:
     try:
         with db() as conn:
-            rows = _file_rows(conn, file_ids)
+            rows = _file_rows(conn, file_ids, movie_ids)
+            before_issues = {(int(r["file_id"]), str(r["kind"])) for r in conn.execute(
+                "SELECT file_id, kind FROM integrity_issues "
+                "WHERE COALESCE(resolved_at,'') = ''")}
         total = len(rows)
         _set(phase="run", total=total, message="开始巡检 %d 个文件…" % total)
         hashed = mismatches = probe_failed = io_errors = 0
@@ -321,13 +333,226 @@ def _run(action: str, file_ids: Optional[List[int]], force: bool = False) -> Non
         if mismatches or probe_failed or io_errors:
             msg += "，发现 %d 处问题（哈希不一致 %d / 探测失败 %d / IO 错误 %d）" % (
                 mismatches + probe_failed + io_errors, mismatches, probe_failed, io_errors)
+        # 新问题：本轮开始前未处理问题之外、当前仍未处理的记录（含已处理后又复发的）
+        new_issues: List[Dict[str, Any]] = []
+        try:
+            with db() as conn:
+                for r in conn.execute(
+                        "SELECT i.file_id, i.kind, i.detail, COALESCE(m.code,'') AS code "
+                        "FROM integrity_issues i LEFT JOIN movies m ON m.id = i.movie_id "
+                        "WHERE COALESCE(i.resolved_at,'') = ''"):
+                    key = (int(r["file_id"]), str(r["kind"]))
+                    if key not in before_issues:
+                        new_issues.append(dict(r))
+        except Exception:  # noqa: BLE001
+            new_issues = []
+        if new_issues:
+            msg += "，新增 %d 处问题" % len(new_issues)
         _set(running=False, phase="done", percent=100, message=msg, current="",
-             finished_at=int(time.time()))
+             finished_at=int(time.time()), new_issues=len(new_issues))
         if (load_config().get("integrity") or {}).get("notify_on_issues", True):
-            notify.event("task_done", "片匣：全量哈希与坏片巡检完成", msg)
+            if new_issues:
+                lines = ["%s %s：%s" % (str(x.get("code") or "").strip(), str(x.get("kind") or ""),
+                                       str(x.get("detail") or "")[:120])
+                         for x in new_issues[:8]]
+                notify.event("task_done", "片匣：巡检发现 %d 处新问题" % len(new_issues),
+                             "\n".join(lines), key="integrity-new")
+            else:
+                notify.event("task_done", "片匣：全量哈希与坏片巡检完成", msg, key="integrity-done")
     except Exception as e:  # noqa: BLE001
         _set(running=False, phase="error", message="巡检失败：" + str(e)[:160],
              error=str(e)[:400], finished_at=int(time.time()))
+    finally:
+        try:
+            _OP_LOCK.release()
+        except RuntimeError:
+            pass
+
+
+# ------------------------------------------------------------------ 自动修复（用健康副本替换）
+
+def _healthy_copy(conn, fid: int, full_hash: str, path: str) -> Optional[Dict[str, Any]]:
+    """找一份 full_hash 相同、校验状态健康、磁盘上实际存在的其它文件。"""
+    if not full_hash:
+        return None
+    target_abs = os.path.abspath(path)
+    rows = conn.execute(
+        "SELECT f.id, f.movie_id, f.path, f.size, f.full_hash "
+        "FROM movie_files f JOIN movies m ON m.id = f.movie_id "
+        "WHERE f.id <> ? AND f.missing = 0 AND COALESCE(f.kind,'local') <> 'online' "
+        "AND COALESCE(m.cold_at,'') = '' AND f.full_hash = ? AND f.hash_state = 'ok' "
+        "AND f.path <> ? ORDER BY f.id", (int(fid), full_hash, path)).fetchall()
+    for r in rows:
+        p = str(r["path"] or "")
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            if os.path.abspath(p) == target_abs or os.path.samefile(p, path):
+                continue
+        except OSError:
+            pass
+        return dict(r)
+    return None
+
+
+def start_repair(file_ids: Optional[List[int]] = None,
+                 issue_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """启动「健康副本修复」长任务：用同 full_hash 的健康副本替换损坏文件。
+
+    损坏文件先移入应用回收站；修复批次记录在 integrity_batches(action='repair')，
+    可按批撤销（把回收站里的原损坏文件放回并恢复问题记录）。
+    """
+    with db() as conn:
+        if issue_ids:
+            ids: List[int] = []
+            for iid in issue_ids:
+                r = conn.execute(
+                    "SELECT file_id FROM integrity_issues WHERE id = ? "
+                    "AND COALESCE(resolved_at,'') = ''", (int(iid),)).fetchone()
+                if r and int(r["file_id"] or 0) > 0:
+                    ids.append(int(r["file_id"]))
+            file_ids = ids
+        elif file_ids is None:
+            file_ids = [int(r["file_id"]) for r in conn.execute(
+                "SELECT DISTINCT file_id FROM integrity_issues "
+                "WHERE COALESCE(resolved_at,'') = '' AND file_id > 0 "
+                "AND kind IN ('hash_mismatch','io_error','probe_fail','decode_fail')")]
+        else:
+            file_ids = [int(x) for x in file_ids if str(x).isdigit()]
+    file_ids = [int(x) for x in (file_ids or []) if str(x).isdigit()]
+    if not file_ids:
+        raise ValueError("没有可修复的问题文件")
+    with _LOCK:
+        if _JOB.get("running"):
+            return dict(_JOB)
+    if not _OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("已有巡检或副本整合在进行中，请稍候")
+    with _LOCK:
+        _JOB.update({
+            "running": True, "phase": "prepare", "total": len(file_ids), "done": 0,
+            "percent": 0, "message": "准备修复 %d 个文件…" % len(file_ids), "cancel": False,
+            "current": "", "action": "repair", "started_at": int(time.time()),
+            "finished_at": 0, "error": "", "hashed": 0, "mismatches": 0,
+            "probe_failed": 0, "io_errors": 0, "done_count": 0, "freed_bytes": 0,
+            "failed": 0, "batch_id": 0, "repaired": 0, "new_issues": 0,
+        })
+    try:
+        submit_long(_run_repair, file_ids)
+    except Exception:
+        _OP_LOCK.release()
+        raise
+    return state()
+
+
+def _run_repair(file_ids: List[int]) -> None:
+    cfg = load_config()
+    repaired: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    total = max(1, len(file_ids))
+    try:
+        for i, fid in enumerate(file_ids, 1):
+            if _cancelled():
+                break
+            with db() as conn:
+                row = conn.execute(
+                    "SELECT f.id, f.movie_id, f.path, f.size, f.full_hash, f.hash_state, "
+                    "m.code FROM movie_files f JOIN movies m ON m.id = f.movie_id "
+                    "WHERE f.id = ? AND f.missing = 0 "
+                    "AND COALESCE(f.kind,'local') <> 'online' "
+                    "AND COALESCE(m.cold_at,'') = ''", (int(fid),)).fetchone()
+                r = dict(row) if row else None
+                healthy = _healthy_copy(conn, int(fid), str((r or {}).get("full_hash") or ""),
+                                        str((r or {}).get("path") or "")) if r else None
+            _set(current=Path(str((r or {}).get("path") or "")).name)
+            if not r:
+                failed.append({"file_id": int(fid), "path": "",
+                               "error": "文件记录不存在或已冷归档 / 缺失"})
+                _set(done=i, percent=int(i * 100 / total), failed=len(failed))
+                continue
+            path = str(r["path"] or "")
+            if not healthy:
+                failed.append({"file_id": int(fid), "path": path,
+                               "error": "没有可用的健康副本（需 full_hash 相同且校验通过）"})
+                _set(done=i, percent=int(i * 100 / total), failed=len(failed))
+                continue
+            healthy_path = str(healthy["path"] or "")
+            target = Path(path)
+            if not os.path.isfile(path):
+                failed.append({"file_id": int(fid), "path": path, "error": "目标文件不存在"})
+                _set(done=i, percent=int(i * 100 / total), failed=len(failed))
+                continue
+            tmp = target.with_name(target.name + ".avm-repair-tmp")
+            ok_trash, trash_path, err_trash = trash.move_to_trash(path, cfg)
+            if not ok_trash:
+                failed.append({"file_id": int(fid), "path": path,
+                               "error": err_trash or "移入回收站失败"})
+                _set(done=i, percent=int(i * 100 / total), failed=len(failed))
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(healthy_path, str(tmp))
+                os.replace(str(tmp), str(target))
+                digest, size, err = _sha256_file(str(target))
+                if err or digest != str(r["full_hash"] or ""):
+                    raise RuntimeError(err or "修复后 SHA256 与基线不一致")
+                pst, pnote = _probe_file(str(target))
+                with db() as conn:
+                    conn.execute(
+                        "UPDATE movie_files SET hash_state='ok', hash_at=?, size=?, "
+                        "probe_state=?, probe_note=?, probe_at=? WHERE id=?",
+                        (_now(), int(size or 0), pst, pnote[:200], _now(), int(fid)))
+                    for kind in ("hash_mismatch", "io_error", "size_changed", "decode_fail"):
+                        _clear_issue(conn, int(fid), kind)
+                    if pst == "ok":
+                        _clear_issue(conn, int(fid), "probe_fail")
+                    else:
+                        _record_issue(conn, int(fid), int(r["movie_id"]), path, "probe_fail",
+                                      pnote, int(size or 0))
+                repaired.append({
+                    "file_id": int(fid), "movie_id": int(r["movie_id"] or 0), "path": path,
+                    "healthy_file_id": int(healthy["id"]), "healthy_path": healthy_path,
+                    "trash_path": trash_path, "size": int(size or 0),
+                })
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                # 修复失败：尽量把原损坏文件从回收站还原回原路径
+                try:
+                    if trash_path and Path(trash_path).exists():
+                        if target.exists():
+                            target.unlink()
+                        shutil.move(str(trash_path), str(target))
+                except OSError:
+                    pass
+                failed.append({"file_id": int(fid), "path": path, "error": str(exc)[:180]})
+            _set(done=i, percent=int(i * 100 / total), failed=len(failed),
+                 repaired=len(repaired))
+        batch_id = 0
+        if repaired:
+            with db() as conn:
+                cur = conn.execute(
+                    "INSERT INTO integrity_batches(action, items_json, created_at) "
+                    "VALUES ('repair', ?, ?)",
+                    (json.dumps(repaired, ensure_ascii=False), _now()))
+                batch_id = int(cur.lastrowid or 0)
+        msg = "修复完成：%d 个文件已用健康副本替换" % len(repaired)
+        if failed:
+            msg += "，%d 个失败" % len(failed)
+        _set(running=False, phase="done", percent=100, done=len(file_ids), message=msg,
+             current="", finished_at=int(time.time()), batch_id=batch_id,
+             failed=len(failed), repaired=len(repaired),
+             error="" if repaired or not failed else "；".join(
+                 str(x.get("error") or "") for x in failed[:3]))
+        notify.event("task_done", "片匣：" + msg,
+                     "\n".join("%s：%s" % (Path(str(x.get("path") or "")).name,
+                                          x.get("error")) for x in failed[:5]),
+                     key="integrity-repair")
+    except Exception as exc:  # noqa: BLE001
+        _set(running=False, phase="error", message="修复失败：" + str(exc)[:160],
+             error=str(exc)[:400], finished_at=int(time.time()))
     finally:
         try:
             _OP_LOCK.release()
@@ -543,7 +768,8 @@ def consolidate_batches(limit: int = 30) -> Dict[str, Any]:
         except Exception:
             items = []
         r["count"] = len(items)
-        r["freed_bytes"] = sum(int(x.get("size") or 0) for x in items)
+        r["freed_bytes"] = 0 if r.get("action") == "repair" else sum(
+            int(x.get("size") or 0) for x in items)
     return {"ok": True, "items": rows}
 
 
@@ -576,6 +802,22 @@ def undo_batch(batch_id: int) -> Dict[str, Any]:
                             shutil.copy2(keep, path)
                         else:
                             raise FileNotFoundError("保留文件已不存在，无法复原独立副本")
+                    elif b["action"] == "repair":
+                        trash_path = str(it.get("trash_path") or "")
+                        if not trash_path or not os.path.isfile(trash_path):
+                            raise FileNotFoundError("原损坏文件已不在回收站，无法撤销修复")
+                        Path(path).parent.mkdir(parents=True, exist_ok=True)
+                        if Path(path).exists():
+                            Path(path).unlink()
+                        shutil.move(trash_path, path)
+                        fid = int(it.get("file_id") or 0)
+                        mid = int(it.get("movie_id") or 0)
+                        conn.execute("UPDATE movie_files SET hash_state='corrupt', hash_at=? "
+                                     "WHERE id=?", (_now(), fid))
+                        if fid and mid:
+                            _record_issue(conn, fid, mid, path, "hash_mismatch",
+                                          "已撤销修复：文件恢复为修复前的损坏版本",
+                                          int(it.get("size") or 0))
                     else:
                         did = int(it.get("deleted_id") or 0)
                         if not did:

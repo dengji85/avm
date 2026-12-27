@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { state } from '../state.js'
-import { getStats, getStatsEnhanced, getRankings, listMovies, getStorage, getWatchHistory, getWatchAnalytics, getTasteProfile, getArchiveStats } from '../api.js'
+import { getStats, getStatsEnhanced, getRankings, listMovies, getStorage, getWatchHistory, getWatchAnalytics, getTasteProfile, getArchiveStats, getMonthlyReport } from '../api.js'
 import { fmtMin, fmtSize, fmtDuration, fmtDate } from '../utils.js'
 import { t } from '../i18n/index.js'
 import { toast } from '../utils.js'
@@ -670,6 +670,32 @@ function insightText(it) {
     default: return ''
   }
 }
+
+/* ===== 月度报告 HTML 导出（自包含文档，封面已内嵌） ===== */
+const _now = new Date()
+const reportMonth = ref(`${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}`)
+const reportBusy = ref(false)
+async function exportMonthlyReport() {
+  if (reportBusy.value) return
+  reportBusy.value = true
+  try {
+    const r = await getMonthlyReport(reportMonth.value)
+    const blob = new Blob([r.html || ''], { type: 'text/html;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = r.filename || `avm-monthly-${reportMonth.value}.html`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    toast(t('stats.reportDone'), 'ok')
+  } catch (e) {
+    toast(e.message || t('stats.reportFailed'), 'err')
+  } finally {
+    reportBusy.value = false
+  }
+}
 </script>
 
 <template>
@@ -686,6 +712,11 @@ function insightText(it) {
             @click="activeTab = t[0]"
           >{{ $t(t[1]) }}</button>
         </div>
+        <input type="month" class="inp sm stats-report-month" v-model="reportMonth"
+               :title="$t('stats.reportMonth')" :aria-label="$t('stats.reportMonth')" />
+        <button class="btn ghost" :disabled="reportBusy" @click="exportMonthlyReport">
+          {{ reportBusy ? $t('stats.reportBusy') : $t('stats.exportReport') }}
+        </button>
         <button class="btn ghost" @click="loadAll">{{ $t('stats.refresh') }}</button>
       </template>
     </PageHead>
@@ -1864,4 +1895,5 @@ function insightText(it) {
   .wa-kpis { grid-template-columns: repeat(2, 1fr); }
   .wa-insights { gap: var(--sp-2); }
 }
+.stats-report-month { max-width: 140px; }
 </style>

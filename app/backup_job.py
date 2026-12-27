@@ -46,6 +46,12 @@ NAME_RE = re.compile(r"^avm-backup-(\d{8}-\d{6})-([a-z]+)\.zip$")
 # 备份包内的文件清单（相对 DATA_DIR）。这些都是数据资产或运行凭据，丢了要重来。
 CORE_FILES = ("library.db", "config.json", "access_token.txt",
               "api_keys.json", "site_cookies.json", "subscription_schedule.json")
+# 凭据类文件：默认不随备份包打包（避免推送到 WebDAV / 转发备份包时泄露）；
+# 需要整机迁移时可在备份参数里显式 include_secrets。
+SECRET_FILES = ("access_token.txt", "api_keys.json", "site_cookies.json")
+CONFIG_FILES = ("config.json", "access_token.txt", "api_keys.json",
+                "site_cookies.json", "subscription_schedule.json")
+_SECRET_SENTINEL = "***"
 CORE_DIRS = ("covers", "avatars", "fanarts", "subs", "sub_covers", "adcheck")
 # 可选：预览缩略图（可重建但耗时）——默认随封面一起进包，covers/preview 已在 covers 内
 
@@ -142,8 +148,12 @@ def _db_stats(db_file: Path) -> Dict[str, Any]:
         return {"integrity": "error: %s" % e, "tables": {}}
 
 
-def _collect_entries(snapshot: Path) -> List[Tuple[str, Path]]:
-    """列出要打包的 (zip 内相对路径, 磁盘路径)，按固定顺序去重。"""
+def _collect_entries(snapshot: Path, include_secrets: bool = False,
+                     config_path: Optional[Path] = None) -> List[Tuple[str, Path]]:
+    """列出要打包的 (zip 内相对路径, 磁盘路径)，按固定顺序去重。
+
+    默认不打包 SECRET_FILES；config.json 传 config_path 时用脱敏副本代替。
+    """
     out: List[Tuple[str, Path]] = []
     seen = set()
 
@@ -154,9 +164,13 @@ def _collect_entries(snapshot: Path) -> List[Tuple[str, Path]]:
         out.append((arc, path))
 
     add("library.db", snapshot)
+    add("config.json", config_path or (DATA_DIR / "config.json"))
     for name in CORE_FILES:
-        if name != "library.db":
-            add(name, DATA_DIR / name)
+        if name in ("library.db", "config.json"):
+            continue
+        if not include_secrets and name in SECRET_FILES:
+            continue
+        add(name, DATA_DIR / name)
     for dname in CORE_DIRS:
         base = DATA_DIR / dname
         if not base.is_dir():
@@ -165,6 +179,76 @@ def _collect_entries(snapshot: Path) -> List[Tuple[str, Path]]:
             if p.is_file():
                 add(p.relative_to(DATA_DIR).as_posix(), p)
     return out
+
+
+# ------------------------------------------------------------------ 凭据脱敏
+
+def _mask_secrets(obj: Any, key: str = "") -> Any:
+    """备份用配置脱敏：密钥字段与通知渠道 URL 替换成占位符 ``***``。
+
+    恢复时遇到 ``***`` 会保留本机当前值，所以不会把占位符写进真实配置。
+    """
+    from .logs import _is_secret_key
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            secret = _is_secret_key(k) or (
+                key == "channels" and kl in ("url", "webhook", "endpoint"))
+            if secret:
+                if isinstance(v, (dict, list)):
+                    out[k] = _SECRET_SENTINEL
+                elif v in (None, "", False, 0):
+                    out[k] = v
+                else:
+                    out[k] = _SECRET_SENTINEL
+            else:
+                out[k] = _mask_secrets(v, kl)
+        return out
+    if isinstance(obj, list):
+        return [_mask_secrets(x, key) for x in obj]
+    return obj
+
+
+def _merge_masked(current: Any, incoming: Any) -> Any:
+    """恢复脱敏配置：incoming 里的 ``***`` 保留 current 的本机值。"""
+    if incoming == _SECRET_SENTINEL:
+        if isinstance(current, (dict, list)):
+            return current
+        return current if current not in (None, "") else ""
+    if isinstance(incoming, dict):
+        cur = current if isinstance(current, dict) else {}
+        out: Dict[str, Any] = dict(cur)
+        for k, v in incoming.items():
+            if v == _SECRET_SENTINEL:
+                out[k] = cur.get(k, "")
+            elif isinstance(v, (dict, list)):
+                out[k] = _merge_masked(cur.get(k), v)
+            else:
+                out[k] = v
+        return out
+    if isinstance(incoming, list):
+        cur_list = current if isinstance(current, list) else []
+        if incoming and all(isinstance(x, dict) for x in incoming):
+            def ident(x: Dict[str, Any]):
+                for k in ("id", "name", "type"):
+                    if x.get(k) not in (None, ""):
+                        return k, str(x.get(k))
+                return None
+            cur_map = {}
+            for x in cur_list:
+                if isinstance(x, dict) and ident(x):
+                    cur_map[ident(x)] = x
+            return [_merge_masked(cur_map.get(ident(x)) if ident(x) else None, x)
+                    for x in incoming]
+        return incoming
+    return incoming
+
+
+def _sanitized_config_file(dest: Path) -> None:
+    cfg = load_config(refresh=True)
+    dest.write_text(json.dumps(_mask_secrets(cfg), ensure_ascii=False, indent=2),
+                    encoding="utf-8")
 
 
 def _list_local() -> List[Dict[str, Any]]:
@@ -337,8 +421,13 @@ def _cleanup_old(keep: int) -> int:
 
 # ------------------------------------------------------------------ 创建备份
 
-def start(trigger: str = "manual", destination_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """启动备份任务；已在跑时返回当前进度（幂等）。"""
+def start(trigger: str = "manual", destination_ids: Optional[List[str]] = None,
+          include_secrets: Optional[bool] = None) -> Dict[str, Any]:
+    """启动备份任务；已在跑时返回当前进度（幂等）。
+
+    include_secrets=None 时按配置 backup.include_secrets（默认关闭）决定是否把
+    访问令牌 / API Key / 站点 Cookie 打进备份包。
+    """
     with _LOCK:
         if _JOB.get("running"):
             return dict(_JOB)
@@ -352,13 +441,15 @@ def start(trigger: str = "manual", destination_ids: Optional[List[str]] = None) 
             "started_at": int(time.time()), "finished_at": 0, "error": "",
             "remote_errors": [],
         })
-    submit_long(_run_create, trigger, destination_ids)
+    submit_long(_run_create, trigger, destination_ids, include_secrets)
     return state()
 
 
-def _run_create(trigger: str, destination_ids: Optional[List[str]]) -> None:
+def _run_create(trigger: str, destination_ids: Optional[List[str]],
+                include_secrets: Optional[bool] = None) -> None:
     try:
-        _create_locked(trigger=trigger, destination_ids=destination_ids, notify_done=True)
+        _create_locked(trigger=trigger, destination_ids=destination_ids, notify_done=True,
+                       include_secrets=include_secrets)
     except Exception as e:  # noqa: BLE001
         _set(running=False, phase="error", message="备份失败：" + str(e)[:200],
              error=str(e)[:500], finished_at=int(time.time()))
@@ -372,23 +463,32 @@ def _run_create(trigger: str, destination_ids: Optional[List[str]]) -> None:
 
 def _create_locked(trigger: str = "manual",
                    destination_ids: Optional[List[str]] = None,
-                   notify_done: bool = True) -> Dict[str, Any]:
+                   notify_done: bool = True,
+                   include_secrets: Optional[bool] = None) -> Dict[str, Any]:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if not DB_PATH.exists():
         raise RuntimeError("数据库不存在：%s" % DB_PATH)
 
     cfg = load_config()
+    if include_secrets is None:
+        include_secrets = bool((cfg.get("backup") or {}).get("include_secrets"))
+    include_secrets = bool(include_secrets)
     # 触发类型统一成小写字母：文件名、manifest 与清理保护使用同一个值（如 pre-restore → prerestore）
     trigger = re.sub(r"[^a-z]", "", str(trigger or "")) or "manual"
     stamp = _now_stamp()
     name = "avm-backup-%s-%s.zip" % (stamp, trigger)
     zip_path = BACKUP_DIR / name
     snapshot = BACKUP_DIR / (".snapshot-%s.db" % stamp)
+    sanitized_cfg = BACKUP_DIR / (".snapshot-%s-config.json" % stamp)
 
     _set(phase="snapshot", message="正在生成数据库一致性快照…")
     try:
         _snapshot_db(snapshot)
-        entries = _collect_entries(snapshot)
+        if not include_secrets:
+            _sanitized_config_file(sanitized_cfg)
+        entries = _collect_entries(
+            snapshot, include_secrets=include_secrets,
+            config_path=None if include_secrets else sanitized_cfg)
         total = max(1, len(entries))
         _set(total=total, done=0, phase="hash", message="正在校验 %d 个文件…" % len(entries))
 
@@ -412,6 +512,8 @@ def _create_locked(trigger: str = "manual",
             "app_version": __import__("app").__version__,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "trigger": trigger,
+            "secrets_included": include_secrets,
+            "secrets_masked": not include_secrets,
             "db": db_meta,
             "db_stats": _db_stats(snapshot),
             "files": files_meta,
@@ -442,6 +544,10 @@ def _create_locked(trigger: str = "manual",
                 Path(str(snapshot) + suffix).unlink()
             except OSError:
                 pass
+        try:
+            sanitized_cfg.unlink()
+        except OSError:
+            pass
 
     if _cancelled():
         try:
@@ -493,8 +599,35 @@ def _resolve_backup(name: str) -> Path:
     return p
 
 
+def _live_counts() -> Dict[str, int]:
+    """当前库的关键表行数（预检差异预览用；只读，不触碰缺失库）。"""
+    out: Dict[str, int] = {}
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % DB_PATH.as_posix(), uri=True)
+        try:
+            for t in ("movies", "movie_files", "tags", "watch_sessions"):
+                try:
+                    out[t] = int(conn.execute('SELECT COUNT(*) FROM "%s"' % t).fetchone()[0])
+                except sqlite3.Error:
+                    out[t] = 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def _arc_scope(arc: str) -> str:
+    """备份包内路径所属的恢复范围：db / config / assets。"""
+    if arc == "library.db":
+        return "db"
+    if arc in CONFIG_FILES:
+        return "config"
+    return "assets"
+
+
 def inspect(name: str) -> Dict[str, Any]:
-    """只读预检：解析 manifest、校验 zip 完整性、给出恢复摘要与确认令牌。"""
+    """只读预检：解析 manifest、校验 zip 完整性、给出恢复摘要、差异与确认令牌。"""
     path = _resolve_backup(name)
     try:
         with zipfile.ZipFile(path, "r") as zf:
@@ -505,6 +638,7 @@ def inspect(name: str) -> Dict[str, Any]:
             if "manifest.json" not in names:
                 raise ValueError("这不是片匣备份包（缺少 manifest.json）")
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            raw_cfg = zf.read("config.json") if "config.json" in names else None
     except zipfile.BadZipFile:
         raise ValueError("备份包不是有效的 zip 文件")
     if manifest.get("format") != FORMAT:
@@ -517,6 +651,23 @@ def inspect(name: str) -> Dict[str, Any]:
         raise ValueError("备份包缺少必要文件：%s" % ", ".join(missing[:5] or ["library.db"]))
     db_meta = manifest.get("db") or {}
     stats = manifest.get("db_stats") or {}
+    tables = stats.get("tables") or {}
+    # 凭据是否随包 / 是否脱敏：旧包没有 manifest 标记时，按包里是否有凭据文件判断
+    secret_in_zip = [s for s in SECRET_FILES if s in names]
+    secrets_included = bool(manifest.get("secrets_included")) or bool(secret_in_zip)
+    secrets_masked = bool(manifest.get("secrets_masked")) or not secret_in_zip
+    # 与当前库 / 配置的差异预览（配置比较用脱敏后的副本，避免把密钥差异当成内容差异）
+    config_diff: List[str] = []
+    if raw_cfg is not None:
+        try:
+            incoming_cfg = _mask_secrets(json.loads(raw_cfg.decode("utf-8")))
+            cur_cfg = _mask_secrets(load_config(refresh=True))
+            keys = set(incoming_cfg or {}) | set(cur_cfg or {})
+            config_diff = sorted(k for k in keys
+                                 if (incoming_cfg or {}).get(k) != (cur_cfg or {}).get(k))
+        except (ValueError, UnicodeDecodeError):
+            config_diff = []
+    cur = _live_counts()
     token = hashlib.sha256(("%s|%s|%s" % (
         name, db_meta.get("sha256") or "", manifest.get("created_at") or "")).encode("utf-8")).hexdigest()
     return {
@@ -529,14 +680,31 @@ def inspect(name: str) -> Dict[str, Any]:
         "file_count": len(entries),
         "total_bytes": sum(int(f.get("bytes") or 0) for f in entries),
         "db_integrity": stats.get("integrity") or "",
-        "db_tables": stats.get("tables") or {},
+        "db_tables": tables,
         "manifest_sha256": db_meta.get("sha256") or "",
         "confirm_token": token,
+        "secrets_included": secrets_included,
+        "secrets_masked": secrets_masked,
+        "scopes": ["all", "db", "config", "assets"],
+        "compare": {
+            "movies": {"backup": int(tables.get("movies") or 0),
+                       "current": int(cur.get("movies") or 0)},
+            "files": {"backup": int(tables.get("movie_files") or 0),
+                      "current": int(cur.get("movie_files") or 0)},
+            "config_changed": config_diff,
+        },
     }
 
 
-def restore(name: str, confirm_token: str = "") -> Dict[str, Any]:
-    """一键恢复：先留恢复前快照 → 校验文件 → 写回数据库与资产文件。"""
+def restore(name: str, confirm_token: str = "", scope: str = "all") -> Dict[str, Any]:
+    """一键恢复（可限定范围）：先留恢复前快照 → 校验文件 → 写回数据库 / 配置 / 资产。
+
+    scope：all（全部）/ db（仅数据库）/ config（仅配置与凭据文件）/ assets（仅封面等资产）。
+    """
+    scope = str(scope or "all").strip() or "all"
+    if scope not in ("all", "db", "config", "assets"):
+        raise ValueError("不支持的恢复范围：%s（可用：all / db / config / assets）" % scope)
+    want = {"db", "config", "assets"} if scope == "all" else {scope}
     if not _OP_LOCK.acquire(blocking=False):
         raise RuntimeError("已有备份或恢复在进行中，请稍候")
     try:
@@ -570,20 +738,22 @@ def restore(name: str, confirm_token: str = "") -> Dict[str, Any]:
                     raise ValueError("文件校验失败：%s" % arc)
                 return data
 
-            # 1) 校验并写出数据库快照
+            # 1) 校验并写出数据库快照（仅 scope 含 db 时）
             db_meta = next((f for f in entries if f.get("path") == "library.db"), None)
-            if not db_meta:
-                raise ValueError("备份包缺少 library.db")
             tmp_dir = BACKUP_DIR / (".restore-%d" % int(time.time() * 1000))
             tmp_dir.mkdir(parents=True, exist_ok=True)
             try:
-                db_tmp = tmp_dir / "library.db"
-                db_tmp.write_bytes(checked_read("library.db", db_meta.get("sha256") or ""))
-                st = _db_stats(db_tmp)
-                if not str(st.get("integrity") or "").startswith("ok"):
-                    raise ValueError("备份数据库未通过完整性检查：%s" % st.get("integrity"))
+                db_tmp = None
+                if "db" in want:
+                    if not db_meta:
+                        raise ValueError("备份包缺少 library.db")
+                    db_tmp = tmp_dir / "library.db"
+                    db_tmp.write_bytes(checked_read("library.db", db_meta.get("sha256") or ""))
+                    st = _db_stats(db_tmp)
+                    if not str(st.get("integrity") or "").startswith("ok"):
+                        raise ValueError("备份数据库未通过完整性检查：%s" % st.get("integrity"))
 
-                # 2) 逐项校验其余文件 SHA256（先全校验通过再动磁盘，避免写到一半失败）
+                # 2) 逐项校验所选范围的文件 SHA256（先全校验通过再动磁盘，避免写到一半失败）
                 payloads: List[Tuple[str, bytes]] = []
                 for i, f in enumerate(entries):
                     if _cancelled():
@@ -593,22 +763,25 @@ def restore(name: str, confirm_token: str = "") -> Dict[str, Any]:
                         raise ValueError("备份包包含非法路径：%s" % arc)
                     if arc == "library.db":
                         continue       # 已在上面单独校验并写出
+                    if _arc_scope(arc) not in want:
+                        continue
                     if arc not in zf.namelist():
                         raise ValueError("备份包缺少文件：%s" % arc)
                     payloads.append((arc, checked_read(arc, f.get("sha256") or "")))
                     _set(done=i + 1, total=total, percent=5 + int(30 * (i + 1) / total), current=arc)
 
                 # 3) 写回数据库（在线 backup，事务安全）；写库前再确认一次取消
-                if _cancelled():
-                    raise _Cancelled()
-                with _LOCK:
-                    _JOB.update({"phase": "db", "message": "正在恢复数据库…", "percent": 45})
-                src = sqlite3.connect("file:%s?mode=ro" % db_tmp.as_posix(), uri=True)
-                try:
-                    with db() as conn:
-                        src.backup(conn)
-                finally:
-                    src.close()
+                if db_tmp is not None:
+                    if _cancelled():
+                        raise _Cancelled()
+                    with _LOCK:
+                        _JOB.update({"phase": "db", "message": "正在恢复数据库…", "percent": 45})
+                    src = sqlite3.connect("file:%s?mode=ro" % db_tmp.as_posix(), uri=True)
+                    try:
+                        with db() as conn:
+                            src.backup(conn)
+                    finally:
+                        src.close()
 
                 # 4) 覆盖资产与配置文件（原子替换，防止半截）
                 with _LOCK:
@@ -616,6 +789,18 @@ def restore(name: str, confirm_token: str = "") -> Dict[str, Any]:
                 for i, (arc, data) in enumerate(payloads):
                     if _cancelled():
                         raise _Cancelled()
+                    if arc == "config.json":
+                        # 脱敏备份里的 *** 占位符：合并时保留本机现有密钥；旧版未脱敏备份原样写回
+                        try:
+                            incoming_cfg = json.loads(data.decode("utf-8"))
+                            cur_cfg: Dict[str, Any] = {}
+                            cur_cfg_path = DATA_DIR / "config.json"
+                            if cur_cfg_path.is_file():
+                                cur_cfg = json.loads(cur_cfg_path.read_text(encoding="utf-8"))
+                            data = json.dumps(_merge_masked(cur_cfg, incoming_cfg),
+                                              ensure_ascii=False, indent=2).encode("utf-8")
+                        except (ValueError, UnicodeDecodeError):
+                            pass
                     target = (DATA_DIR / arc).resolve()
                     if target != DATA_DIR.resolve() and DATA_DIR.resolve() not in target.parents:
                         raise ValueError("非法恢复路径：%s" % arc)
@@ -644,11 +829,19 @@ def restore(name: str, confirm_token: str = "") -> Dict[str, Any]:
     else:
         # 让配置缓存失效、重新读回恢复后的设置（会话/任务状态需前端刷新）
         load_config(refresh=True)
-        msg = "恢复完成：%s。建议刷新页面（或重启服务）以应用全部设置。" % name
+        labels = {"all": "全部", "db": "仅数据库", "config": "仅配置", "assets": "仅封面等资产"}
+        secrets_kept = bool("config" in want and not info.get("secrets_included"))
+        note = ""
+        if secrets_kept:
+            note = (" 凭据（访问令牌 / API Key / 站点 Cookie）未随此备份覆盖，已保留本机现有；"
+                    "换机恢复后请重新配置。")
+        msg = "恢复完成（%s）：%s。建议刷新页面（或重启服务）以应用全部设置。%s" % (
+            labels.get(scope, scope), name, note)
         _set(running=False, phase="done", percent=100, message=msg,
              current="", finished_at=int(time.time()))
         notify.event("backup_done", "片匣：恢复完成", msg, key=name)
-        return {"ok": True, "message": msg, "restored": name, "refresh": True}
+        return {"ok": True, "message": msg, "restored": name, "refresh": True,
+                "scope": scope, "secrets_kept": secrets_kept}
     finally:
         try:
             _OP_LOCK.release()

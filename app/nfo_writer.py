@@ -135,8 +135,23 @@ def _backup(target: Path) -> None:
         pass
 
 
+def _marker_chapters(movie_id: int) -> List[Dict[str, Any]]:
+    """取该片的精彩时刻，供 NFO <chapters> 使用；失败一律返回空列表。"""
+    try:
+        with db() as conn:
+            rows = query_all(
+                conn,
+                "SELECT start_sec, end_sec, label FROM movie_markers "
+                "WHERE movie_id = ? ORDER BY start_sec, sort, id", (int(movie_id),))
+        return [{"start": float(r.get("start_sec") or 0),
+                 "end": float(r.get("end_sec") or 0),
+                 "label": r.get("label") or ""} for r in rows]
+    except Exception:
+        return []
+
+
 def _write_nfo(target: Path, movie: Dict[str, Any], poster: str, fanart: str,
-               ec: Dict[str, Any]) -> str:
+               ec: Dict[str, Any], chapters: Optional[List[Dict[str, Any]]] = None) -> str:
     """写 NFO，返回状态：written / exists_skip / failed。"""
     strategy = str(ec.get("on_conflict") or "skip").lower()
     existed = target.exists()
@@ -167,7 +182,8 @@ def _write_nfo(target: Path, movie: Dict[str, Any], poster: str, fanart: str,
         movie, poster=poster, fanart=fanart,
         rating_field=str(ec.get("rating_field") or "userrating"),
         title_mode=str(ec.get("title_mode") or "default"),
-        title_template=str(ec.get("title_template") or "{title}"))
+        title_template=str(ec.get("title_template") or "{title}"),
+        chapters=chapters)
     root = nfo_mod.merge_into(existing_root, fresh) if existing_root is not None else fresh
 
     tmp = target.with_name(target.name + ".tmp")
@@ -254,6 +270,9 @@ def export_detail(movie: Dict[str, Any], cfg: Dict[str, Any] | None = None,
 
     nfo_written = 0
     nfo_skipped = False
+    chapters: Optional[List[Dict[str, Any]]] = None
+    if ec.get("markers_as_chapters") and movie.get("id"):
+        chapters = _marker_chapters(int(movie["id"]))
     for folder, video in groups.values():
         if not folder.is_dir():
             res["skipped"] = res["skipped"] or "no_dir"
@@ -280,7 +299,8 @@ def export_detail(movie: Dict[str, Any], cfg: Dict[str, Any] | None = None,
         if ec.get("write_nfo", True):
             target = _nfo_target(folder, video, ec)
             try:
-                status = _write_nfo(target, movie, poster_name, fanart_name, ec)
+                status = _write_nfo(target, movie, poster_name, fanart_name, ec,
+                                    chapters=chapters)
             except Exception as exc:  # 兜底：任何意外都只记录，不冒泡
                 status = "failed"
                 res["error"] = str(exc)[:200]

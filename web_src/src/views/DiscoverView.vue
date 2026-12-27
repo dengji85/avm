@@ -12,7 +12,7 @@
  */
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { state, NAV_TABS, openMoviePlayer, openPlayQueue, clearPlayQueue, goSearch, toggleDiscreet } from '../state.js'
-import { t } from '../i18n/index.js'
+import { t, contentLang } from '../i18n/index.js'
 import { toast, fmtMin, fmtSize, qualityTag, coverFallback } from '../utils.js'
 import {
   listMovies, getRecommend, getFacets, getMovie, coverThumbUrl, toggleFlag,
@@ -252,22 +252,22 @@ const rows = computed(() => {
     {
       key: 'hd4k',
       title: t('discover.hd4k'),
-      fetch: (page, size) => listMovies({ flags: 'hd4k', page, page_size: size }),
+      fetch: (page, size) => listMovies({ tl: contentLang(), flags: 'hd4k', page, page_size: size }),
     },
     {
       key: 'recent',
       title: t('discover.recentlyAdded'),
-      fetch: (page, size) => listMovies({ sort: 'added_desc', page, page_size: size }),
+      fetch: (page, size) => listMovies({ tl: contentLang(), sort: 'added_desc', page, page_size: size }),
     },
     {
       key: 'top',
       title: t('discover.topRated'),
-      fetch: (page, size) => listMovies({ sort: 'rating_desc', page, page_size: size }),
+      fetch: (page, size) => listMovies({ tl: contentLang(), sort: 'rating_desc', page, page_size: size }),
     },
     {
       key: 'random',
       title: t('discover.randomPick'),
-      fetch: (page, size) => listMovies({ sort: 'random', page, page_size: size }),
+      fetch: (page, size) => listMovies({ tl: contentLang(), sort: 'random', page, page_size: size }),
     },
   ]
   const push = (prefix, list, limit, param) => {
@@ -276,7 +276,7 @@ const rows = computed(() => {
         key: prefix + it.name,
         title: it.name,
         sub: it.count != null ? `${it.count}` : '',
-        fetch: (page, size) => listMovies({ [param]: it.name, page, page_size: size }),
+        fetch: (page, size) => listMovies({ tl: contentLang(), [param]: it.name, page, page_size: size }),
       })
     })
   }
@@ -324,7 +324,7 @@ async function loadHero(seed = 0) {
   } catch (e) { list = [] }
   if (!list.length) {
     try {
-      const r = await listMovies({ sort: 'rating_desc', page: 1, page_size: 12 })
+      const r = await listMovies({ tl: contentLang(), sort: 'rating_desc', page: 1, page_size: 12 })
       list = r.items || []
     } catch (e) { list = [] }
   }
@@ -564,7 +564,7 @@ const showStart = computed(() =>
   !!state.config && libLoaded.value && !checklistHidden.value && libTotal.value === 0)
 async function refreshLibTotal() {
   try {
-    const r = await listMovies({ page: 1, page_size: 1 })
+    const r = await listMovies({ tl: contentLang(), page: 1, page_size: 1 })
     libTotal.value = Number(r.total) || 0
     libLoaded.value = true
   } catch (e) { /* 离线时保留上次结果；首次失败也不误判为空库 */ }

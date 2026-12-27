@@ -111,3 +111,11 @@ export function useI18n() {
     setLang,
   }
 }
+
+/** 当前界面语言对应的元数据目标语言（卡片译文 / 详情翻译共用，保证口径一致）。 */
+export function contentLang() {
+  const code = i18nState.lang
+  if (code === 'zh-TW') return 'zh-Hant'
+  if (code === 'en') return 'en'
+  return 'zh-Hans'
+}

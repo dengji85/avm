@@ -778,7 +778,8 @@ LEFT JOIN watch_progress wp ON wp.movie_id = m.id
 """
 
 
-def _build_where(params: Dict[str, Any]) -> Tuple[str, List[Any]]:
+def _build_where(params: Dict[str, Any],
+                 conn: Optional[sqlite3.Connection] = None) -> Tuple[str, List[Any]]:
     clauses: List[str] = []
     args: List[Any] = []
     op = " OR " if str(params.get("op") or "AND").upper() == "OR" else " AND "
@@ -802,10 +803,12 @@ def _build_where(params: Dict[str, Any]) -> Tuple[str, List[Any]]:
             "           WHERE ma.movie_id = m.id AND a.name LIKE ?)"
             " OR EXISTS(SELECT 1 FROM movie_files f WHERE f.movie_id = m.id AND f.filename LIKE ?)"
             " OR EXISTS(SELECT 1 FROM movie_sources ms WHERE ms.movie_id = m.id"
-            "           AND (ms.site LIKE ? OR ms.title LIKE ?)))"
+            "           AND (ms.site LIKE ? OR ms.title LIKE ?))"
+            " OR EXISTS(SELECT 1 FROM movie_translations mt WHERE mt.movie_id = m.id"
+            "           AND mt.text LIKE ?))"
         )
         args.append(code_like)
-        args.extend([like] * 9)
+        args.extend([like] * 10)
     if q_subs:
         clauses.append("(" + " OR ".join(q_subs) + ")")
 
@@ -973,6 +976,13 @@ def _build_where(params: Dict[str, Any]) -> Tuple[str, List[Any]]:
         pass
     elif not params.get("include_archived"):
         where += (" AND " if where else " WHERE ") + "COALESCE(m.archived_at, '') = ''"
+    # 黑名单 / 屏蔽规则：默认从列表、搜索、合集与 AI 找片中排除；显式 include_blocked=1 可回看
+    if conn is not None and not params.get("include_blocked"):
+        from . import blacklist
+        bclause, bargs = blacklist.sql_filter(conn)
+        if bclause:
+            where += (" AND " if where else " WHERE ") + bclause
+            args.extend(bargs)
     return where, args
 
 
@@ -1097,7 +1107,7 @@ def find_movies(conn: sqlite3.Connection, params: Dict[str, Any] | None = None) 
 
 
 def search_movies(conn: sqlite3.Connection, params: Dict[str, Any]) -> Dict[str, Any]:
-    where, args = _build_where(params)
+    where, args = _build_where(params, conn)
     order = SORTS.get(str(params.get("sort") or "added_desc"), SORTS["added_desc"])
     page = max(1, int(params.get("page") or 1))
     size = min(500, max(1, int(params.get("page_size") or 60)))
@@ -1115,12 +1125,31 @@ def search_movies(conn: sqlite3.Connection, params: Dict[str, Any]) -> Dict[str,
         f"{_LIST_SELECT}{where} ORDER BY {order} LIMIT ? OFFSET ?",
         [*args, size, offset],
     )
+    items = [_row_to_card(r) for r in rows]
+    # 冷归档影片：冷盘离线时卡片打标记（根状态 15 秒短缓存，不会每片都探测磁盘）
+    if any(c.get("cold_at") for c in items):
+        from . import cold_archive
+        offline = {str(x).replace("\\", "/").lower()
+                   for x in cold_archive.roots_status().get("offline") or []}
+        for card in items:
+            if card.get("cold_at"):
+                root = str(card.get("cold_root") or "").replace("\\", "/").lower()
+                card["cold_offline"] = bool(root and root in offline)
+    # 卡片标题译文：按调用方界面语言传入 tl；只回传与当前源文本匹配的译文
+    lang = str(params.get("tl") or "").strip()
+    if lang and items:
+        from . import meta_translate
+        tr = meta_translate.title_map(conn, items, lang)
+        for card in items:
+            text = tr.get(int(card["id"]))
+            if text:
+                card["title_tr"] = text
     return {
         "total": total,
         "page": page,
         "page_size": size,
         "pages": max(1, (total + size - 1) // size),
-        "items": [_row_to_card(r) for r in rows],
+        "items": items,
     }
 
 
@@ -1284,6 +1313,10 @@ def similar_candidates(conn: sqlite3.Connection, movie_id: int,
         r["genres"] = sorted(genres.get(mid, ()))
         r["tags"] = sorted(tags.get(mid, ()))
         r["actresses"] = sorted(actress.get(mid, ()))
+    from . import blacklist as _blacklist
+    _blocked = _blacklist.blocked_ids(conn)
+    if _blocked:
+        rows = [r for r in rows if int(r["id"]) not in _blocked]
     return rows
 
 
@@ -1800,6 +1833,13 @@ def movie_detail(conn: sqlite3.Connection, movie_id: int) -> Optional[Dict[str, 
     # 元数据翻译缓存：只回传与当前标题 / 简介源文本匹配的译文，{lang: {title, plot}}
     from . import meta_translate
     row["translations"] = meta_translate.cached_map(conn, movie_id)
+    # 冷归档影片：冷盘离线时详情页给出提示并仍允许尝试回迁
+    row["cold_offline"] = False
+    if row.get("cold_at"):
+        from . import cold_archive
+        offline = {str(x).replace("\\", "/").lower()
+                   for x in cold_archive.roots_status().get("offline") or []}
+        row["cold_offline"] = str(row.get("cold_root") or "").replace("\\", "/").lower() in offline
     return row
 
 
@@ -2518,7 +2558,7 @@ def smart_query(conn: sqlite3.Connection, rule: Any, page: int = 1,
     if cond and cond not in params:
         params[cond] = 1
 
-    where, args = _build_where(params)
+    where, args = _build_where(params, conn)
     order = SORTS.get(str(params.get("sort") or "added_desc"), SORTS["added_desc"])
     page = max(1, int(page or 1))
     size = min(500, max(1, int(size or 60)))
@@ -4086,6 +4126,11 @@ def recommend_movies(conn: sqlite3.Connection, limit: int = 30, seed: int = None
         conn,
         "SELECT id, code, title, cover, year, runtime, rating, uncensored, "
         "studio_id, series_id, favorite, watchlist FROM movies")
+    # 推荐与发现同样排除命中屏蔽规则的影片
+    from . import blacklist as _blacklist
+    _blocked = _blacklist.blocked_ids(conn)
+    if _blocked:
+        movies = [m for m in movies if int(m["id"]) not in _blocked]
     gmap: Dict[int, List[int]] = {}
     for r in query_all(conn, "SELECT movie_id, genre_id FROM movie_genre"):
         gmap.setdefault(int(r["movie_id"]), []).append(int(r["genre_id"]))

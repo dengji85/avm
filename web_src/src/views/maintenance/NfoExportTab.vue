@@ -15,6 +15,7 @@ const NFO_DEFAULTS = {
   image_naming: 'numbered', nfo_naming: 'match-video', on_conflict: 'skip',
   backup: true, rating_field: 'userrating', title_mode: 'default',
   title_template: '{title}', path_map: [], notify_emby: true,
+  markers_as_chapters: false,
 }
 
 const cfg = reactive({ ...NFO_DEFAULTS })
@@ -59,6 +60,7 @@ async function save() {
       title_mode: cfg.title_mode || 'default',
       title_template: cfg.title_template || '{title}',
       path_map: parsePathMap(pathMapText.value), notify_emby: !!cfg.notify_emby,
+      markers_as_chapters: !!cfg.markers_as_chapters,
     } })
     toast(t('settings.exportSaved'), 'ok')
   } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
@@ -200,6 +202,11 @@ onBeforeUnmount(() => clearTimeout(timer))
             <textarea v-model="pathMapText" rows="2" :placeholder="$t('settings.pathMapPh')"></textarea>
             <span class="hint">{{ $t('settings.pathMapHint') }}</span>
           </div>
+          <div class="frow">
+            <label>{{ $t('settings.nfoChapters') }}</label>
+            <label class="toggle"><input type="checkbox" v-model="cfg.markers_as_chapters" /><span class="track"></span></label>
+          </div>
+          <p class="hint">{{ $t('settings.nfoChaptersHint') }}</p>
           <div class="frow">
             <label>{{ $t('settings.notifyEmby') }}</label>
             <label class="toggle"><input type="checkbox" v-model="cfg.notify_emby" /><span class="track"></span></label>

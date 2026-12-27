@@ -110,7 +110,7 @@ async function play(e) {
     class="card"
     :class="{ selected, waterfall: mode === 'waterfall' }"
     @click="onCardClick"
-    :title="m.title || m.code"
+    :title="m.title_tr ? `${m.title_tr} · ${m.title || ''}` : (m.title || m.code)"
   >
     <div class="thumb">
       <img
@@ -163,7 +163,8 @@ async function play(e) {
         <span v-if="m.embed_sub_zh" class="tag sub embed" :title="$t('flag.embedZh')">内字</span>
         <span v-if="m.uncensored" class="tag unc">无码</span>
         <span v-if="quality" class="tag hd">{{ quality }}</span>
-        <span v-if="m.cold_at" class="tag cold" :title="$t('flag.coldArchived')">{{ $t('flag.coldShort') }}</span>
+        <span v-if="m.cold_at" class="tag cold" :class="{ off: m.cold_offline }"
+              :title="m.cold_offline ? $t('flag.coldOffline') : $t('flag.coldArchived')">{{ m.cold_offline ? $t('flag.coldOfflineShort') : $t('flag.coldShort') }}</span>
         <span v-if="m.duration_minutes" class="tag">{{ fmtMin(m.duration_minutes) }}</span>
         <span v-if="srcLabel" class="tag src" :class="m.source_state" :title="srcTitle">
           {{ $t(srcLabel) }}<i v-if="m.site_count" class="src-dot" :class="availDot"></i>
@@ -175,7 +176,8 @@ async function play(e) {
     </div>
 
     <div class="meta">
-      <div class="title">{{ m.title || m.code || '未命名' }}</div>
+      <div class="title">{{ m.title_tr || m.title || m.code || '未命名' }}</div>
+      <div v-if="m.title_tr && m.title" class="title-orig" :title="m.title">{{ m.title }}</div>
       <div v-if="m.actresses && m.actresses.length" class="meta-act" :title="m.actresses.join(' / ')">
         <span v-for="a in m.actresses.slice(0, 3)" :key="a" class="act" @click.stop.prevent="onTagClick($event, 'actress', a)">{{ a }}</span>
         <span v-if="m.actresses.length > 3" class="more">+{{ m.actresses.length - 3 }}</span>
@@ -209,6 +211,7 @@ async function play(e) {
 .bl-tags .tag.src.page { color: var(--c-warn, #d29922); border-color: var(--c-warn, #d29922); }
 .bl-tags .tag.src.empty { color: var(--c-text-3); opacity: .75; }
 .bl-tags .tag.cold { color: var(--c-accent); border-color: var(--c-accent); }
+.bl-tags .tag.cold.off { color: var(--c-err, #f85149); border-color: var(--c-err, #f85149); }
 .src-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
 .src-dot.ok { background: var(--c-success, #3fb950); }
 .src-dot.page { background: var(--c-warn, #d29922); }
@@ -225,6 +228,15 @@ async function play(e) {
 }
 
 /* 卡片 meta 区：类型/标签快速筛选条 */
+.title-orig {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--c-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .meta-tags {
   display: flex;
   flex-wrap: wrap;

@@ -5,7 +5,7 @@ import {
   subTargets, subLibraryOptions, subTargetFromLibrary, subTargetsFromLibraryBulk,
   subTargetCreate, subTargetUpdate, subTargetDelete,
   subFindings, subFindingActresses, subFindingCover,
-  subRead, subMarkUnread, subSeen, subIgnore, subRestore, subSave, subBulk,
+  subRead, subMarkUnread, subSeen, subIgnore, subRestore, subSave, subBulk, subResources,
   subRules, subRuleCreate, subRuleUpdate, subRuleDelete, subRulesPreview,
   subScanStart, subScanState, subScanCancel, subUnread,
   subSchedule, subSchedulePreview,
@@ -13,7 +13,7 @@ import {
   getConfig, putConfig,
 } from '../api.js'
 import { t } from '../i18n/index.js'
-import { toast } from '../utils.js'
+import { toast, copyText } from '../utils.js'
 import PageHead from '../components/PageHead.vue'
 
 const TABS = [
@@ -222,6 +222,43 @@ const subCfg = ref({
   scan_interval_minutes: 360,
   auto_probe: true,
 })
+/* Torznab 资源候选（Prowlarr / Jackett）：api_key 不回显，留空表示不改 */
+const tz = reactive({ enabled: false, url: '', api_key: '', has_key: false, categories: '', limit: 10 })
+/* 单条发现卡片的资源候选（作品页 / 站点搜索 / 库内来源 / Torznab） */
+const resOpen = ref(0)
+const resLoading = ref(0)
+const resMap = reactive({})
+async function toggleResources(it) {
+  if (resOpen.value === it.id) { resOpen.value = 0; return }
+  resOpen.value = it.id
+  if (resMap[it.id]) return
+  resLoading.value = it.id
+  try {
+    const r = await subResources(it.id)
+    resMap[it.id] = r.items || []
+  } catch (e) {
+    resMap[it.id] = []
+    toast(e.message || 'error', 'err')
+  } finally {
+    if (resLoading.value === it.id) resLoading.value = 0
+  }
+}
+// 资源候选只做「打开页面 / 复制链接」，不在前端请求资源本身
+function resKindLabel(r) {
+  const k = String((r && r.kind) || 'page')
+  const key = 'subscriptions.resourceKinds.' + k
+  return t(key) === key ? (r.source || k) : t(key)
+}
+function resPageUrl(r) {
+  return r.page_url || r.play_url || ''
+}
+function resCopyValue(r) {
+  return r.magnet || r.link || r.page_url || r.play_url || ''
+}
+function copyRes(r) {
+  const v = resCopyValue(r)
+  if (v) copyText(v)
+}
 /* 自动扫描的定时状态与表达式预览：下次何时跑、表达式是否合法 */
 const schedule = ref({})
 const cronPreview = ref(null)
@@ -402,6 +439,15 @@ async function loadCfg() {
     // 详情页那套第三方站点，卡片上直接复用
     onlineSites.value = ((c && c.online_sites) || []).filter(
       x => x.enabled && x.url && x.url.includes('{code}'))
+    const tzc = (c && c.torznab) || {}
+    Object.assign(tz, {
+      enabled: !!tzc.enabled,
+      url: tzc.url || '',
+      api_key: '',
+      has_key: !!tzc.has_key,
+      categories: tzc.categories || '',
+      limit: Number(tzc.limit) || 10,
+    })
   } catch (e) { /* 读不到就用默认值 */ }
   loadSchedule()
 }
@@ -478,7 +524,18 @@ async function saveCfg() {
         scan_interval_minutes: Math.max(30, Math.min(10080,
           Number(subCfg.value.scan_interval_minutes) || 360)),
       },
+      torznab: {
+        enabled: !!tz.enabled,
+        url: String(tz.url || '').trim(),
+        categories: String(tz.categories || '').trim(),
+        limit: Math.max(1, Math.min(50, Number(tz.limit) || 10)),
+        ...(String(tz.api_key || '').trim() ? { api_key: String(tz.api_key).trim() } : {}),
+      },
     })
+    if (String(tz.api_key || '').trim()) {
+      tz.has_key = true
+      tz.api_key = ''
+    }
     toast(t('subscriptions.msg.cfgSaved'), 'ok')
     loadSchedule()
   } catch (e) { toast(errText(e), 'err') }
@@ -1382,7 +1439,35 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
                   </div>
+                  <button class="btn tiny ghost" :class="{ on: resOpen === row.it.id }"
+                          @click="toggleResources(row.it)">
+                    {{ resLoading === row.it.id ? $t('subscriptions.actions.resourcesLoading')
+                                                : $t('subscriptions.actions.resources') }}
+                  </button>
                 </div>
+                <ul v-if="resOpen === row.it.id" class="sc-res">
+                  <li v-if="resLoading === row.it.id" class="muted sm">
+                    {{ $t('subscriptions.actions.resourcesLoading') }}
+                  </li>
+                  <li v-else-if="!(resMap[row.it.id] || []).length" class="muted sm">
+                    {{ $t('subscriptions.empty.resources') }}
+                  </li>
+                  <template v-else>
+                    <li v-for="(r, i) in resMap[row.it.id]" :key="i">
+                      <span class="tag">{{ resKindLabel(r) }}</span>
+                      <a v-if="resPageUrl(r)" :href="resPageUrl(r)" target="_blank" rel="noopener"
+                         class="sc-res-title ellipsis" :title="r.title">{{ r.title }}</a>
+                      <span v-else class="sc-res-title ellipsis" :title="r.title">{{ r.title }}</span>
+                      <span v-if="r.seeders" class="tag ok">
+                        {{ $t('subscriptions.resources.seeders', { n: r.seeders }) }}
+                      </span>
+                      <span class="tg-grow"></span>
+                      <button v-if="resCopyValue(r)" class="btn tiny ghost" @click="copyRes(r)">
+                        {{ r.magnet ? $t('subscriptions.resources.copyMagnet') : $t('subscriptions.resources.copyLink') }}
+                      </button>
+                    </li>
+                  </template>
+                </ul>
               </div>
             </article>
           </template>
@@ -1443,6 +1528,34 @@ onBeforeUnmount(() => {
             <div v-else-if="subCfg.enabled && schedule.next_due_at" class="cfg-full">
               {{ $t('subscriptions.cfg.nextRun', { at: schedule.next_due_at }) }}
             </div>
+          </div>
+        </details>
+
+        <details class="sub-cfg">
+          <summary>
+            <b>{{ $t('subscriptions.cfg.torznab') }}</b>
+            <span class="muted sm">
+              {{ !tz.enabled ? $t('subscriptions.actions.disabled')
+                 : (tz.url ? $t('subscriptions.cfg.torznabOn') : $t('subscriptions.cfg.torznabNoUrl')) }}
+            </span>
+          </summary>
+          <div class="sub-form">
+            <label class="toggle"><input type="checkbox" v-model="tz.enabled" /><span class="track"></span></label>
+            <span>{{ $t('subscriptions.cfg.torznabEnabled') }}</span>
+            <label class="muted sm">{{ $t('subscriptions.cfg.torznabUrl') }}</label>
+            <input class="inp sm grow" v-model.trim="tz.url" :placeholder="$t('subscriptions.cfg.torznabUrlPh')"
+                   spellcheck="false" />
+            <label class="muted sm">{{ $t('subscriptions.cfg.torznabKey') }}</label>
+            <input class="inp sm" type="password" autocomplete="off" v-model.trim="tz.api_key"
+                   :placeholder="tz.has_key ? $t('subscriptions.cfg.torznabKeySet')
+                                           : $t('subscriptions.cfg.torznabKeyUnset')" />
+            <label class="muted sm">{{ $t('subscriptions.cfg.torznabCats') }}</label>
+            <input class="inp sm" style="max-width:140px" v-model.trim="tz.categories"
+                   :placeholder="$t('subscriptions.cfg.torznabCatsPh')" />
+            <label class="muted sm">{{ $t('subscriptions.cfg.torznabLimit') }}</label>
+            <input class="inp sm" type="number" min="1" max="50" style="max-width:90px" v-model.number="tz.limit" />
+            <button class="btn ghost" @click="saveCfg">{{ $t('subscriptions.actions.saveCfg') }}</button>
+            <div class="cfg-full">{{ $t('subscriptions.cfg.torznabHint') }}</div>
           </div>
         </details>
 
@@ -1992,6 +2105,7 @@ onBeforeUnmount(() => {
 }
 .sc-res li { display: flex; gap: 8px; align-items: center; }
 .sc-res a { color: var(--c-primary); text-decoration: none; }
+.sc-res-title { flex: 1; min-width: 0; }
 .sub-more { display: flex; justify-content: center; padding: var(--sp-3); }
 
 .sub-form {

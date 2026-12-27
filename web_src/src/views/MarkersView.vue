@@ -7,6 +7,9 @@ import PageHead from '../components/PageHead.vue'
 import Pager from '../components/Pager.vue'
 
 const items = ref([])
+const groups = ref([])
+const grouped = ref(false)
+const collapsed = ref([])
 const tags = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -16,6 +19,24 @@ const loading = ref(false)
 const error = ref('')
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const viewGroups = computed(() => {
+  if (grouped.value) return groups.value
+  if (!items.value.length) return []
+  return [{ tag: '', count: items.value.length, items: items.value }]
+})
+
+function groupKey(g) {
+  return g && g.tag ? g.tag : '__untagged'
+}
+function isCollapsed(g) {
+  return collapsed.value.includes(groupKey(g))
+}
+function toggleGroup(g) {
+  const k = groupKey(g)
+  const i = collapsed.value.indexOf(k)
+  if (i >= 0) collapsed.value.splice(i, 1)
+  else collapsed.value.push(k)
+}
 
 function fmtClock(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0))
@@ -54,16 +75,26 @@ async function load() {
       page: page.value,
       page_size: pageSize,
       tag: selected.value.join(','),
+      group_by: grouped.value ? 'tag' : '',
     })
     items.value = (r && r.items) || []
+    groups.value = (r && r.groups) || []
     tags.value = (r && r.tags) || []
     total.value = Number((r && r.total) || 0)
   } catch (e) {
     error.value = e.message || t('markers.loadFailed')
     items.value = []
+    groups.value = []
   } finally {
     loading.value = false
   }
+}
+
+function toggleGroupMode() {
+  grouped.value = !grouped.value
+  page.value = 1
+  collapsed.value = []
+  load()
 }
 
 function toggleTag(name) {
@@ -119,6 +150,9 @@ watch(() => state.markersFilter, (v) => { if (v) applyExternalFilter() })
     <div class="view-body mk-view">
       <PageHead :title="$t('markers.title')" :sub="$t('markers.sub')">
         <template #actions>
+          <button class="btn ghost" :class="{ on: grouped }" @click="toggleGroupMode">
+            {{ $t('markers.groupByTag') }}
+          </button>
           <button class="btn ghost" @click="load">{{ $t('markers.refresh') }}</button>
         </template>
       </PageHead>
@@ -136,58 +170,70 @@ watch(() => state.markersFilter, (v) => { if (v) applyExternalFilter() })
 
       <div v-if="loading" class="mk-hint">{{ $t('markers.loading') }}</div>
       <div v-else-if="error" class="mk-hint err">{{ error }}</div>
-      <div v-else-if="!items.length" class="mk-empty">
+      <div v-else-if="!viewGroups.length" class="mk-empty">
         <div class="mk-empty-ico">⚑</div>
         <b>{{ selected.length ? $t('markers.emptyFiltered') : $t('markers.empty') }}</b>
         <p>{{ $t('markers.emptyHint') }}</p>
         <button v-if="selected.length" class="btn tiny" @click="clearTags">{{ $t('markers.clearTags') }}</button>
       </div>
 
-      <div v-else class="mk-grid">
-        <div
-          v-for="m in items"
-          :key="m.id"
-          class="mk-card"
-          role="button"
-          tabindex="0"
-          :title="$t('markers.open')"
-          @click="openMarker(m)"
-          @keydown.enter="openMarker(m)"
-        >
-          <div class="mk-thumb" @mouseenter="onHover(m)" @mouseleave="onLeave">
-            <video
-              v-if="m.preview && hoverKey === m.id"
-              class="mk-video"
-              :src="previewUrl(m)"
-              :poster="thumbUrl(m) || undefined"
-              muted loop playsinline autoplay preload="none"
-              @error="hoverKey = 0"
-            ></video>
-            <img v-else-if="m.thumb" :src="thumbUrl(m)" alt="" loading="lazy" />
-            <div v-else class="mk-ph">▶</div>
-            <span class="mk-time tabular">{{ fmtClock(m.start) }}</span>
-            <span v-if="m.primary" class="mk-star" :title="$t('player.markerPrimary')">★</span>
-          </div>
-          <div class="mk-body">
-            <div class="mk-top">
-              <span class="mk-code ellipsis">{{ m.movie.code || m.movie.title }}</span>
-              <span class="mk-range tabular">{{ fmtClock(m.start) }}–{{ fmtClock(m.end) }}</span>
+      <div v-else class="mk-groups">
+        <section v-for="g in viewGroups" :key="groupKey(g)" class="mk-group">
+          <button v-if="grouped" class="mk-group-head" @click="toggleGroup(g)">
+            <span class="mk-group-caret">{{ isCollapsed(g) ? '▸' : '▾' }}</span>
+            <b>{{ g.tag || $t('markers.ungrouped') }}</b>
+            <span class="mk-n">{{ g.count }}</span>
+            <span v-if="g.count > g.items.length" class="muted sm">
+              {{ $t('markers.groupShown', { n: g.items.length }) }}
+            </span>
+          </button>
+          <div v-show="!grouped || !isCollapsed(g)" class="mk-grid">
+            <div
+              v-for="m in g.items"
+              :key="m.id"
+              class="mk-card"
+              role="button"
+              tabindex="0"
+              :title="$t('markers.open')"
+              @click="openMarker(m)"
+              @keydown.enter="openMarker(m)"
+            >
+              <div class="mk-thumb" @mouseenter="onHover(m)" @mouseleave="onLeave">
+                <video
+                  v-if="m.preview && hoverKey === m.id"
+                  class="mk-video"
+                  :src="previewUrl(m)"
+                  :poster="thumbUrl(m) || undefined"
+                  muted loop playsinline autoplay preload="none"
+                  @error="hoverKey = 0"
+                ></video>
+                <img v-else-if="m.thumb" :src="thumbUrl(m)" alt="" loading="lazy" />
+                <div v-else class="mk-ph">▶</div>
+                <span class="mk-time tabular">{{ fmtClock(m.start) }}</span>
+                <span v-if="m.primary" class="mk-star" :title="$t('player.markerPrimary')">★</span>
+              </div>
+              <div class="mk-body">
+                <div class="mk-top">
+                  <span class="mk-code ellipsis">{{ m.movie.code || m.movie.title }}</span>
+                  <span class="mk-range tabular">{{ fmtClock(m.start) }}–{{ fmtClock(m.end) }}</span>
+                </div>
+                <div class="mk-label ellipsis">{{ m.label || $t('markers.moment') }}</div>
+                <div v-if="m.tags.length" class="mk-tagrow">
+                  <button
+                    v-for="tg in m.tags"
+                    :key="tg"
+                    class="mk-tag"
+                    :class="{ on: selected.includes(tg) }"
+                    @click.stop="toggleTag(tg)"
+                  >{{ tg }}</button>
+                </div>
+              </div>
             </div>
-            <div class="mk-label ellipsis">{{ m.label || $t('markers.moment') }}</div>
-            <div v-if="m.tags.length" class="mk-tagrow">
-              <button
-                v-for="tg in m.tags"
-                :key="tg"
-                class="mk-tag"
-                :class="{ on: selected.includes(tg) }"
-                @click.stop="toggleTag(tg)"
-              >{{ tg }}</button>
-            </div>
           </div>
-        </div>
+        </section>
       </div>
 
-      <Pager v-if="!loading && pageCount > 1" :page="page" :page-count="pageCount" :total="total" @go="goPage" />
+      <Pager v-if="!grouped && !loading && pageCount > 1" :page="page" :page-count="pageCount" :total="total" @go="goPage" />
     </div>
   </section>
 </template>
@@ -225,6 +271,19 @@ watch(() => state.markersFilter, (v) => { if (v) applyExternalFilter() })
   gap: var(--sp-3);
   padding: var(--sp-2) var(--sp-4);
 }
+.mk-groups { display: flex; flex-direction: column; padding-bottom: 12px; }
+.mk-group { display: flex; flex-direction: column; }
+.mk-group-head {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; padding: 9px var(--sp-4);
+  border: 0; border-top: 1px dashed var(--c-line);
+  background: transparent; color: var(--c-text);
+  cursor: pointer; text-align: left; font-size: var(--fs-sm);
+}
+.mk-group:first-child .mk-group-head { border-top: 0; }
+.mk-group-head:hover { background: var(--c-surface-2); }
+.mk-group-caret { width: 12px; color: var(--c-text-3); }
+.mk-group-head .muted { margin-left: auto; }
 
 .mk-card {
   display: flex; flex-direction: column;

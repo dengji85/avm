@@ -31,6 +31,21 @@ def integrity_start(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any
             action=str(payload.get("action") or "full"),
             file_ids=payload.get("file_ids"),
             force=bool(payload.get("force", False)),
+            movie_ids=payload.get("movie_ids"),
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/hashcheck/repair")
+def integrity_repair(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """用同 full_hash 的健康副本替换损坏文件（不传 issue_ids / file_ids 则修复全部问题文件）。"""
+    try:
+        return integrity_job.start_repair(
+            file_ids=payload.get("file_ids"),
+            issue_ids=payload.get("issue_ids"),
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

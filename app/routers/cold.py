@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, HTTPException
 
 from .. import cold_archive
+from ..cron import CronError, upcoming
 
 router = APIRouter()
 
@@ -76,6 +77,26 @@ def cold_cancel() -> Dict[str, Any]:
 @router.get("/cold/batches")
 def cold_batches(limit: int = 30) -> Dict[str, Any]:
     return cold_archive.batches(limit)
+
+
+@router.get("/cold/status")
+def cold_status(force: bool = False) -> Dict[str, Any]:
+    """冷盘根目录在线 / 离线状态（供卡片角标与详情页提示）。"""
+    return {"ok": True, **cold_archive.roots_status(force=bool(force))}
+
+
+@router.get("/cold/schedule/preview")
+def cold_schedule_preview(expr: str = "", count: int = 3) -> Dict[str, Any]:
+    """自动冷归档配置回显 + cron 预览（只读，不触发任务）。"""
+    a = cold_archive.auto_config()
+    use = expr or a["cron"]
+    try:
+        times = upcoming(use, count)
+    except CronError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "enabled": a["enabled"], "cron": use,
+            "target_root": cold_archive.auto_target(), "mode": a["mode"],
+            "upcoming": [t.strftime("%Y-%m-%d %H:%M") for t in times]}
 
 
 @router.post("/cold/undo/{batch_id}")

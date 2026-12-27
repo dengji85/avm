@@ -1447,6 +1447,9 @@ def _evaluate_rows(conn, rows: List[Dict[str, Any]], cfg: Dict[str, Any],
     # 共演判定：作品元信息里出现 ≥2 位「已订阅且启用」的女优
     sub_actresses = {str(t.get("name") or "") for t in target_rows.values()
                      if t.get("kind") == "actress" and _bool(t.get("enabled", 1))}
+    # 全局黑名单：命中的发现一律不进入提醒（「已过滤」里原因显示为 blacklist）
+    from . import blacklist as _blacklist
+    g_blacklist = _blacklist.load_active_rules(conn)
     result: Dict[int, Dict[str, Any]] = {}
     for r in rows:
         fid = int(r["id"])
@@ -1462,6 +1465,10 @@ def _evaluate_rows(conn, rows: List[Dict[str, Any]], cfg: Dict[str, Any],
         if isinstance(act, list):
             co_names = sorted({str(a) for a in act if str(a) and str(a) in sub_actresses})
         co_star = len(co_names) >= 2
+        if g_blacklist and _blacklist.match_finding(g_blacklist, r):
+            result[fid] = {"visible": False, "reasons": ["blacklist"], "targets": targets,
+                           "co_star": co_star, "co_names": co_names}
+            continue
         if not targets:
             # 目标已删除但发现记录保留：不进入提醒列表
             result[fid] = {"visible": False, "reasons": ["no_target"], "targets": [],
@@ -1795,6 +1802,16 @@ def resources(conn, finding_id: int) -> Dict[str, Any]:
                         "kind": "library", "page_url": r.get("page_url") or "",
                         "play_url": r.get("play_url") or "", "magnet": "", "seeders": 0,
                         "movie_id": int(r["mid"])})
+    # Torznab（Prowlarr / Jackett）候选：只展示链接 / 磁力，失败静默降级
+    try:
+        from . import torznab
+        tcfg = torznab.config(load_config())
+        if tcfg.get("enabled") and str(tcfg.get("url") or "").strip() and code:
+            got = torznab.search(load_config(), code)
+            for it in got.get("items") or []:
+                out.insert(0, it)
+    except Exception:  # noqa: BLE001
+        pass
     return {"code": code, "items": out}
 
 

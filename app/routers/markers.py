@@ -414,8 +414,12 @@ def list_markers(movie_id: int) -> Dict[str, Any]:
 
 @router.get("/markers")
 def list_all_markers(page: int = 1, page_size: int = 24, tag: str = "",
-                     movie_id: int = 0) -> Dict[str, Any]:
-    """标记墙：跨影片列出标记，可按标签 / 影片筛选（归档影片不出现在墙上）。"""
+                     movie_id: int = 0, group_by: str = "") -> Dict[str, Any]:
+    """标记墙：跨影片列出标记，可按标签 / 影片筛选（归档影片不出现在墙上）。
+
+    ``group_by=tag`` 时改按标签分组返回（每组最多 12 条预览），供折叠分组浏览；
+    未打标签的标记归到 ``tag=""`` 的「未分组」。
+    """
     page = max(1, int(page or 1))
     size = min(MAX_PAGE_SIZE, max(1, int(page_size or 24)))
     names: List[str] = []
@@ -439,20 +443,17 @@ def list_all_markers(page: int = 1, page_size: int = 24, tag: str = "",
         params.extend(names)
     cond = " AND ".join(where)
 
+    grouping = str(group_by or "").strip().lower() == "tag"
+    row_sql = ("SELECT mk.id, mk.movie_id, mk.start_sec, mk.end_sec, mk.label, mk.kind, mk.color, "
+               "mk.sort, mk.is_primary, mk.thumb, mk.preview, mk.created_at, "
+               "mv.code AS mv_code, mv.title AS mv_title "
+               "FROM movie_markers mk JOIN movies mv ON mv.id = mk.movie_id ")
+
     with db() as conn:
         total = int(query_one(
             conn,
             "SELECT COUNT(*) c FROM movie_markers mk JOIN movies mv ON mv.id = mk.movie_id "
             "WHERE " + cond, tuple(params))["c"])
-        rows = query_all(
-            conn,
-            "SELECT mk.id, mk.movie_id, mk.start_sec, mk.end_sec, mk.label, mk.kind, mk.color, "
-            "mk.sort, mk.is_primary, mk.thumb, mk.preview, mk.created_at, "
-            "mv.code AS mv_code, mv.title AS mv_title "
-            "FROM movie_markers mk JOIN movies mv ON mv.id = mk.movie_id "
-            "WHERE " + cond + " ORDER BY mk.created_at DESC, mk.id DESC LIMIT ? OFFSET ?",
-            tuple(params) + (size, (page - 1) * size))
-        tags = _tags_of_markers(conn, [int(r["id"]) for r in rows])
         # 标签分面：只看当前影片范围，不受已选标签影响，否则选完只剩一个选项
         fwhere = ["COALESCE(mv.archived_at,'') = ''"]
         fparams: List[Any] = []
@@ -466,18 +467,77 @@ def list_all_markers(page: int = 1, page_size: int = 24, tag: str = "",
             "JOIN movie_markers mk ON mk.id = mt.marker_id "
             "JOIN movies mv ON mv.id = mk.movie_id WHERE " + " AND ".join(fwhere) +
             " GROUP BY t.name ORDER BY n DESC, t.name LIMIT 40", tuple(fparams))
-        todo = _backfill_page(conn, rows)
+
+        if grouping:
+            group_limit = min(size, 12)
+            group_counts = query_all(
+                conn,
+                "SELECT t.name AS name, COUNT(*) AS n FROM movie_marker_tag mt "
+                "JOIN tags t ON t.id = mt.tag_id "
+                "JOIN movie_markers mk ON mk.id = mt.marker_id "
+                "JOIN movies mv ON mv.id = mk.movie_id WHERE " + cond +
+                " GROUP BY t.name ORDER BY n DESC, t.name LIMIT 40", tuple(params))
+            untagged = query_one(
+                conn,
+                "SELECT COUNT(*) AS c FROM movie_markers mk JOIN movies mv ON mv.id = mk.movie_id "
+                "WHERE " + cond + " AND NOT EXISTS (SELECT 1 FROM movie_marker_tag mt "
+                "WHERE mt.marker_id = mk.id)", tuple(params))
+            raw_groups: List[Dict[str, Any]] = []
+            all_rows: List[Any] = []
+            for gc in group_counts:
+                rows = query_all(
+                    conn, row_sql + "WHERE " + cond +
+                    " AND EXISTS (SELECT 1 FROM movie_marker_tag mt JOIN tags t ON t.id = mt.tag_id "
+                    "WHERE mt.marker_id = mk.id AND t.name = ?) "
+                    "ORDER BY mk.created_at DESC, mk.id DESC LIMIT ?",
+                    tuple(params) + (gc["name"], group_limit))
+                raw_groups.append({"tag": gc["name"], "count": int(gc["n"] or 0), "rows": rows})
+                all_rows.extend(rows)
+            if int((untagged or {}).get("c") or 0) > 0:
+                rows = query_all(
+                    conn, row_sql + "WHERE " + cond +
+                    " AND NOT EXISTS (SELECT 1 FROM movie_marker_tag mt WHERE mt.marker_id = mk.id) "
+                    "ORDER BY mk.created_at DESC, mk.id DESC LIMIT ?",
+                    tuple(params) + (group_limit,))
+                raw_groups.append({"tag": "", "count": int(untagged["c"]), "rows": rows})
+                all_rows.extend(rows)
+            tags = _tags_of_markers(conn, [int(r["id"]) for r in all_rows])
+            todo = _backfill_page(conn, all_rows)
+            rows = []
+        else:
+            rows = query_all(
+                conn, row_sql + "WHERE " + cond +
+                " ORDER BY mk.created_at DESC, mk.id DESC LIMIT ? OFFSET ?",
+                tuple(params) + (size, (page - 1) * size))
+            tags = _tags_of_markers(conn, [int(r["id"]) for r in rows])
+            todo = _backfill_page(conn, rows)
+            raw_groups = []
+
     for mid_movie, mid, sec in todo:
         submit_task(_fill_assets, mid_movie, mid, sec)
-    items = []
-    for r in rows:
+
+    def _item(r: Any) -> Dict[str, Any]:
         item = _public(r, tags.get(int(r["id"]), []))
         item["movie"] = {"id": int(r["movie_id"]), "code": r["mv_code"] or "",
                          "title": r["mv_title"] or ""}
-        items.append(item)
-    return {"ok": True, "total": total, "page": page, "page_size": size,
-            "selected_tags": names, "items": items,
-            "tags": [{"name": r["name"], "count": int(r["n"])} for r in facets]}
+        return item
+
+    base_resp: Dict[str, Any] = {
+        "ok": True, "total": total, "page": page, "page_size": size,
+        "selected_tags": names,
+        "tags": [{"name": r["name"], "count": int(r["n"])} for r in facets],
+    }
+    if grouping:
+        base_resp["grouped"] = True
+        base_resp["groups"] = [
+            {"tag": g["tag"], "count": g["count"],
+             "items": [_item(r) for r in g["rows"]]}
+            for g in raw_groups
+        ]
+        base_resp["items"] = []
+        return base_resp
+    base_resp["items"] = [_item(r) for r in rows]
+    return base_resp
 
 
 @router.post("/movies/{movie_id}/markers")

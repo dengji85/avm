@@ -910,6 +910,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "PRIMARY KEY (movie_id, lang, field))")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_translations_lang "
                  "ON movie_translations(lang, field)")
+    # 屏蔽 / 黑名单规则：按演员 / 标签 / 关键词 / 正则排除影片（见 app/blacklist.py）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS blacklist_rules ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'keyword', "
+        "pattern TEXT NOT NULL DEFAULT '', note TEXT DEFAULT '', "
+        "enabled INTEGER DEFAULT 1, "
+        "created_at TEXT DEFAULT (datetime('now','localtime')))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_blacklist_enabled ON blacklist_rules(enabled)")
+    # 历史重复影片合并记录（可撤销）：source_json 存被并影片整行与关系快照，moved_json 存迁走的明细 id
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS movie_merge_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL, "
+        "target_id INTEGER NOT NULL, source_json TEXT DEFAULT '', "
+        "moved_json TEXT DEFAULT '', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')), undone_at TEXT DEFAULT '')")
+    # 封面感知哈希（pHash）缓存：按影片存当前 cover 的 64 位指纹，供跨片查重
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS movie_phash ("
+        "movie_id INTEGER PRIMARY KEY, cover TEXT NOT NULL DEFAULT '', "
+        "phash TEXT NOT NULL DEFAULT '', "
+        "updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movie_phash_hash ON movie_phash(phash)")
     conn.commit()
 
 

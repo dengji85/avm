@@ -34,7 +34,10 @@ def backup_start(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     ids = payload.get("destination_ids")
     if ids is not None and not isinstance(ids, list):
         raise HTTPException(400, "destination_ids 必须是列表")
-    return backup_job.start(trigger="manual", destination_ids=ids)
+    inc = payload.get("include_secrets")
+    if inc is not None and not isinstance(inc, bool):
+        raise HTTPException(400, "include_secrets 必须是布尔值")
+    return backup_job.start(trigger="manual", destination_ids=ids, include_secrets=inc)
 
 
 @router.post("/backup/cancel")
@@ -128,8 +131,9 @@ async def backup_import(file: UploadFile = File(...)) -> Dict[str, Any]:
 def backup_restore(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
     name = str(payload.get("name") or "")
     token = str(payload.get("confirm_token") or "")
+    scope = str(payload.get("scope") or "all")
     try:
-        return backup_job.restore(name, token)
+        return backup_job.restore(name, token, scope=scope)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except RuntimeError as e:

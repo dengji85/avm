@@ -97,6 +97,75 @@ def cached_map(conn, movie_id: int) -> Dict[str, Dict[str, str]]:
     return out
 
 
+def title_map(conn, rows: List[Dict[str, Any]], lang: str) -> Dict[int, str]:
+    """列表 / 卡片用：返回 {movie_id: 译文标题}（仅匹配当前源文本且与原文不同）。
+
+    rows 需要含 id / title / original_title；一次查询批量取，避免每张卡片各查一次。
+    """
+    if not lang or lang not in TARGETS or not rows:
+        return {}
+    ids = [int(r["id"]) for r in rows if r.get("id") is not None]
+    if not ids:
+        return {}
+    ph = ",".join("?" for _ in ids)
+    hits = query_all(
+        conn,
+        "SELECT movie_id, source_hash, text FROM movie_translations "
+        "WHERE lang = ? AND field = 'title' AND movie_id IN (%s)" % ph,
+        (lang, *ids))
+    by_id: Dict[int, List[Dict[str, Any]]] = {}
+    for r in hits:
+        by_id[int(r["movie_id"])] = r
+    out: Dict[int, str] = {}
+    for r in rows:
+        mid = int(r["id"])
+        hit = by_id.get(mid)
+        if not hit:
+            continue
+        src = source_texts({"title": r.get("title") or "",
+                            "original_title": r.get("original_title") or ""})["title"]
+        text = str(hit.get("text") or "")
+        if not src or not text or text == src:
+            continue
+        if str(hit.get("source_hash") or "") != _src_hash(src):
+            continue
+        out[mid] = text
+    return out
+
+
+def stale_ids(conn, rows: List[Dict[str, Any]], target: str) -> List[int]:
+    """批量任务「原文已变更 / 过期」范围：任一非空字段还缺当前源文本对应的译文。
+
+    与 no_translation 的区别：改了标题或简介后旧缓存仍在表里，但源文本哈希对不上，
+    no_translation 的 NOT EXISTS 不会选中它；这里按字段逐个比对哈希，选出需要重译的片。
+    """
+    if target not in TARGETS or not rows:
+        return []
+    ids = [int(r["id"]) for r in rows if r.get("id") is not None]
+    if not ids:
+        return []
+    ph = ",".join("?" for _ in ids)
+    hits = query_all(
+        conn,
+        "SELECT movie_id, field, source_hash FROM movie_translations "
+        "WHERE lang = ? AND movie_id IN (%s)" % ph, (target, *ids))
+    cache = {(int(r["movie_id"]), str(r["field"] or "")): str(r["source_hash"] or "")
+             for r in hits}
+    out: List[int] = []
+    for r in rows:
+        mid = int(r["id"])
+        src = source_texts(r)
+        stale = False
+        for f in FIELDS:
+            raw = src.get(f) or ""
+            if raw and cache.get((mid, f)) != _src_hash(raw):
+                stale = True
+                break
+        if stale:
+            out.append(mid)
+    return out
+
+
 def _save(conn, movie_id: int, lang: str, field: str, source_hash: str,
           source_text: str, text: str, model: str) -> None:
     conn.execute(
@@ -140,7 +209,7 @@ def translate_movie(movie_id: int, target: str = "zh-Hans", *,
                     cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """翻译一部影片的标题 / 简介并写入缓存，返回逐字段结果。
 
-    force=True 跳过已有译文缓存重新调用模型（源文本已是目标语言时仍直接复用）。
+    force=True 跳过已有译文缓存重新调用模型（包括自动判定的同语言；原文为空仍跳过）。
     所有字段都没有可翻译内容时不会报错；需要调用模型但 AI 未启用时抛 ValueError，
     模型调用失败 / 返回不可用时抛 AiError。
     """
@@ -180,7 +249,9 @@ def translate_movie(movie_id: int, target: str = "zh-Hans", *,
                               "cached": True, "skipped": False, "reason": "",
                               "model": str(hit.get("model") or "")}
                     continue
-            if looks_like_target(raw, target):
+            if looks_like_target(raw, target) and not force:
+                # 已是目标语言：复用原文并记缓存，批量范围下次不再选中它；
+                # force=True 时即使已是目标语言也真正调用模型（给出更通顺的译文）
                 same_lang.append(f)
                 out[f] = {"text": raw, "source": raw, "cached": True, "skipped": True,
                           "reason": "same_lang", "model": ""}

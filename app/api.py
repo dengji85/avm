@@ -30,7 +30,8 @@ from fastapi.responses import (FileResponse, PlainTextResponse, RedirectResponse
 
 from . import ai as ai_mod
 from . import (ai_core, ai_extra, ai_job_scope, ai_jobs, asr, dedupe, dlna,
-               emby as emby_mod, images, meta_translate, nfo_writer, plugins, providers,
+               emby as emby_mod, images, meta_translate, monthly_report, nfo_writer,
+               phash, plugins, providers,
                scanner, scraper, scrape_diag, store, subprobe, subqc, subtext,
                subtitles, translate, vtt)
 from .config import (COVER_DIR, DATA_DIR, IN_CONTAINER, avatar_dir, _deep_merge,
@@ -47,8 +48,10 @@ log = logging.getLogger("avm.stream")
 from .routers import adcheck as _adcheck_api        # noqa: E402
 from .routers import ai_actions as _ai_actions_api  # noqa: E402
 from .routers import backup as _backup_api          # noqa: E402
+from .routers import blacklist as _blacklist_api    # noqa: E402
 from .routers import capacity as _capacity_api      # noqa: E402
 from .routers import cold as _cold_api              # noqa: E402
+from .routers import data_exchange as _data_exchange_api  # noqa: E402
 from .routers import hashcheck as _hashcheck_api    # noqa: E402
 from .routers import covers as _covers_api          # noqa: E402
 from .routers import ext as _ext_api                # noqa: E402
@@ -57,6 +60,7 @@ from .routers import logs as _logs_api              # noqa: E402
 from .routers import markers as _markers_api        # noqa: E402
 from .routers import metatube as _metatube_api      # noqa: E402
 from .routers import meta_translate as _meta_translate_api  # noqa: E402
+from .routers import movie_merge as _movie_merge_api  # noqa: E402
 from .routers import notify as _notify_api          # noqa: E402
 from .routers import organize as _organize_api      # noqa: E402
 from .routers import subscriptions as _subscriptions_api  # noqa: E402
@@ -67,8 +71,10 @@ from .routers import trash as _trash_api            # noqa: E402
 router.include_router(_adcheck_api.router)
 router.include_router(_ai_actions_api.router)
 router.include_router(_backup_api.router)
+router.include_router(_blacklist_api.router)
 router.include_router(_capacity_api.router)
 router.include_router(_cold_api.router)
+router.include_router(_data_exchange_api.router)
 router.include_router(_hashcheck_api.router)
 router.include_router(_covers_api.router)
 router.include_router(_ext_api.router)
@@ -77,6 +83,7 @@ router.include_router(_logs_api.router)
 router.include_router(_markers_api.router)
 router.include_router(_metatube_api.router)
 router.include_router(_meta_translate_api.router)
+router.include_router(_movie_merge_api.router)
 router.include_router(_notify_api.router)
 router.include_router(_organize_api.router)
 router.include_router(_subscriptions_api.router)
@@ -109,6 +116,7 @@ def list_movies(
     no_strm: Optional[int] = None, min_rating: Optional[float] = None,
     max_rating: Optional[float] = None,
     sort: str = "added_desc", op: str = "AND", page: int = 1, page_size: int = 60,
+    tl: str = "",
 ) -> Dict[str, Any]:
     params = {
         "q": q, "actress": actress, "genre": genre, "tag": tag, "studio": studio,
@@ -118,6 +126,8 @@ def list_movies(
         "has_strm": has_strm, "no_strm": no_strm,
         "min_rating": min_rating, "max_rating": max_rating,
         "sort": sort, "op": op, "page": page, "page_size": page_size,
+        # 卡片标题译文的目标语言（空 = 不附译文）
+        "tl": tl,
     }
     with db() as conn:
         return store.search_movies(conn, params)
@@ -885,6 +895,17 @@ def get_year_in_review(year: int = None) -> Dict[str, Any]:
         year = datetime.now().year
     with db() as conn:
         return store.year_in_review(conn, year)
+
+
+@router.get("/stats/monthly-report")
+def stats_monthly_report(month: str = "") -> Dict[str, Any]:
+    """统计月报：返回自包含 HTML 文档字符串（封面内嵌、离线可看）。"""
+    try:
+        monthly_report._bounds(month)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    with db() as conn:
+        return monthly_report.build(conn, month)
 
 
 # ------------------------------------------------------------------ 扫描
@@ -1940,7 +1961,8 @@ def _ai_tags_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
 def _ai_meta_handler(movie_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
     """批量元数据翻译：译标题 / 简介并写缓存（不改原文）。"""
     target = str(payload.get("target") or "zh-Hans")
-    r = meta_translate.translate_movie(movie_id, target)
+    r = meta_translate.translate_movie(movie_id, target,
+                                       force=bool(payload.get("force")))
     fields = r.get("fields") or {}
     errored = [k for k, v in fields.items() if str(v.get("error") or "")]
     if not r.get("translated") and not any(v.get("skipped") for v in fields.values()) \
@@ -2032,7 +2054,8 @@ def ai_jobs_create(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]
         batch_id, job_ids = ai_jobs.submit(
             kind, items,
             payload={"target": str(payload.get("target") or "zh-Hans"),
-                     "bilingual": bool(payload.get("bilingual"))},
+                     "bilingual": bool(payload.get("bilingual")),
+                     "force": bool(payload.get("force"))},
             meta={"scope": str(payload.get("scope") or ""),
                   "filters": payload.get("filters") or {},
                   "limit": len(ids),
@@ -4865,6 +4888,13 @@ def api_set_playhead(cid: int, payload: Dict[str, Any] = Body(default={})) -> Di
 def dedup_scan() -> Dict[str, Any]:
     with db() as conn:
         return dedupe.scan(conn)
+
+
+@router.get("/dedup/phash")
+def dedup_phash(threshold: int = 10, force: bool = False) -> Dict[str, Any]:
+    """封面感知哈希相似组：缓存指纹后按汉明距离归组，只给人工确认候选。"""
+    with db() as conn:
+        return phash.scan(conn, threshold=threshold, force=force)
 
 
 @router.get("/movies/{movie_id}/versions")

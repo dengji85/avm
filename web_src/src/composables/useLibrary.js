@@ -1,6 +1,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { state } from '../state.js'
 import { listMovies } from '../api.js'
+import { contentLang } from '../i18n/index.js'
 import { toast, debounce } from '../utils.js'
 
 /**
@@ -33,6 +34,7 @@ export function useLibrary() {
     page_size: state.page_size,
     op: state.multiOp,
     min_rating: state.minRating || undefined,
+    tl: contentLang(),
   }))
 
   const pageCount = computed(() =>

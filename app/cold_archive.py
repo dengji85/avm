@@ -23,15 +23,19 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import notify, organize, roots as roots_mod
-from .config import load_config, roots_to_scan
+from .config import DATA_DIR, load_config, roots_to_scan
 from .db import db
 from .threadpool import submit_long
+
+_SCHEDULE_FILE = DATA_DIR / "cold_schedule.json"
 
 MODES = ("move", "copy", "hardlink")
 MODE_VERBS = {"move": "移动", "copy": "复制", "hardlink": "硬链接"}
 _PLANS: Dict[str, Dict[str, Any]] = {}
 _PLANS_LOCK = threading.Lock()
 _OP_LOCK = threading.Lock()
+_ROOTS_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_ROOTS_TTL = 15.0
 
 _JOB: Dict[str, Any] = {
     "running": False, "phase": "", "total": 0, "done": 0, "percent": 0,
@@ -460,6 +464,122 @@ def _start_locked(plan: Dict[str, Any]) -> None:
             _OP_LOCK.release()
         except RuntimeError:
             pass
+
+
+# ------------------------------------------------------------------ 定时自动归档
+
+def auto_config() -> Dict[str, Any]:
+    """自动归档配置（缺省值与 config.py 的 archive.auto 一致）。"""
+    acfg = (load_config().get("archive") or {}).get("auto") or {}
+    return {
+        "enabled": bool(acfg.get("enabled")),
+        "cron": str(acfg.get("cron") or "0 4 * * *"),
+        "target_root": str(acfg.get("target_root") or "").strip(),
+        "mode": str(acfg.get("mode") or "move"),
+        "days_since_watch": int(acfg.get("days_since_watch") or 0),
+        "min_rating": float(acfg.get("min_rating") or 0),
+        "min_size_mb": float(acfg.get("min_size_mb") or 0),
+        "limit": max(1, int(acfg.get("limit") or 50)),
+    }
+
+
+def auto_target() -> str:
+    a = auto_config()
+    if a["target_root"]:
+        return a["target_root"]
+    roots = (load_config().get("archive") or {}).get("cold_roots") or []
+    return str(roots[0] or "").strip() if roots else ""
+
+
+def auto_plan(filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """按配置生成自动归档计划（只做 dry-run，不启动任务）。"""
+    a = auto_config()
+    target = auto_target()
+    if not target:
+        raise ValueError("未配置自动归档目标（archive.auto.target_root 或 archive.cold_roots）")
+    f: Dict[str, Any] = dict(filters or {})
+    f.setdefault("days_since_watch", a["days_since_watch"])
+    f.setdefault("min_rating", a["min_rating"])
+    f.setdefault("min_size_mb", a["min_size_mb"])
+    f.setdefault("limit", a["limit"])
+    cand = candidates(f)
+    items = cand.get("items") or []
+    if not items:
+        raise ValueError("按自动归档规则没有命中候选影片")
+    ids = [int(x["id"]) for x in items][:a["limit"]]
+    return archive_plan(movie_ids=ids, filters=f, target_root=target, mode=a["mode"])
+
+
+def auto_start() -> Dict[str, Any]:
+    """定时自动归档：生成计划并启动后台任务（正在归档时跳过）。"""
+    if state().get("running"):
+        return {"ok": False, "message": "归档任务进行中"}
+    plan = auto_plan()
+    st = start(plan["token"])
+    n = len(plan.get("items") or [])
+    notify.event("task_done", "片匣：自动冷归档已开始",
+                 "目标：%s，%d 个文件" % (plan.get("target_root") or "", n),
+                 key="cold-auto")
+    return {"ok": True, "items": n, "target_root": plan.get("target_root") or "",
+            "state": st}
+
+
+def schedule_should_run() -> bool:
+    """定时自动归档判断：按 archive.auto.cron，同分钟只跑一次（关机错过则启动补跑）。"""
+    try:
+        from .cron import parse
+        a = auto_config()
+        if not a["enabled"]:
+            return False
+        spec = parse(a["cron"])
+        now = datetime.now()
+        if now.minute not in spec.minutes or now.hour not in spec.hours:
+            return False
+        if not (now.month in spec.months and
+                (spec.dom_any or now.day in spec.days) and
+                (spec.dow_any or now.isoweekday() % 7 in spec.weekdays)):
+            return False
+        minute_key = now.strftime("%Y-%m-%d %H:%M")
+        try:
+            data = json.loads(_SCHEDULE_FILE.read_text(encoding="utf-8")) \
+                if _SCHEDULE_FILE.exists() else {}
+        except Exception:  # noqa: BLE001
+            data = {}
+        return str(data.get("last_run") or "") != minute_key
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def mark_ran() -> None:
+    try:
+        _SCHEDULE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _SCHEDULE_FILE.write_text(
+            json.dumps({"last_run": datetime.now().strftime("%Y-%m-%d %H:%M")},
+                       ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def roots_status(force: bool = False) -> Dict[str, Any]:
+    """冷盘根目录可用状态（带 15 秒短缓存，避免列表每张卡片都探测磁盘）。"""
+    now = time.time()
+    with _LOCK:
+        cached = _ROOTS_CACHE.get("data")
+        if not force and cached is not None and \
+                now - float(_ROOTS_CACHE.get("at") or 0) < _ROOTS_TTL:
+            return cached
+    from . import capacity
+    c_roots = capacity.cold_roots()
+    states = roots_mod.probe_roots(c_roots)
+    data = {
+        "roots": [{"path": r, "state": states[r].state, "reason": states[r].reason}
+                  for r in c_roots],
+        "offline": [r for r in c_roots if not states[r].usable],
+        "online": [r for r in c_roots if states[r].usable],
+    }
+    with _LOCK:
+        _ROOTS_CACHE.update(at=now, data=data)
+    return data
 
 
 def batches(limit: int = 30) -> Dict[str, Any]:

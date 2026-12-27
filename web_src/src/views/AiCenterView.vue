@@ -179,6 +179,13 @@
                     <span>{{ $t('aiCenter.jobBilingualHint') }}</span>
                   </label>
                 </div>
+                <div v-if="job.kind === 'meta'" class="field">
+                  <label>{{ $t('aiCenter.jobForce') }}</label>
+                  <label class="aic-chk">
+                    <input type="checkbox" v-model="job.force" />
+                    <span>{{ $t('aiCenter.jobForceHint') }}</span>
+                  </label>
+                </div>
               </template>
             </div>
             <details class="aic-adv">
@@ -787,7 +794,7 @@ async function resetPrompt(id) {
 /* ---------- 批量任务（批次） ---------- */
 const job = reactive({
   kind: 'translate', scope: 'untranslated', target: 'zh-Hans', bilingual: false,
-  limit: 200, concurrency: 0, budget: 0,
+  force: false, limit: 200, concurrency: 0, budget: 0,
   filters: { genre: '', actress: '', studio: '', year: '' },
   busy: false,
 })
@@ -808,6 +815,7 @@ const SCOPE_LABEL = {
   from_meta: 'aiCenter.scopeFromMeta',
   no_ai_tags: 'aiCenter.scopeNoAiTags',
   no_translation: 'aiCenter.scopeNoTranslation',
+  stale: 'aiCenter.scopeStale',
   failed: 'aiCenter.scopeFailed',
 }
 const STATUS_LABEL = {
@@ -879,6 +887,7 @@ function jobBody() {
     body.bilingual = !!job.bilingual
   } else if (job.kind === 'meta') {
     body.target = job.target
+    body.force = !!job.force
   }
   return body
 }

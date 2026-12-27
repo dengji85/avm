@@ -4,6 +4,7 @@ import {
   getHashCheck, integrityState, integrityStart, integrityCancel,
   integrityIssues, integrityResolve, integrityDuplicates, integrityConsolidate,
   integrityBatches, integrityUndo, integritySchedulePreview, getConfig, putConfig,
+  integrityRepair,
 } from '../../api.js'
 import { toast, confirmDialog, fmtSize } from '../../utils.js'
 import { t } from '../../i18n/index.js'
@@ -104,6 +105,22 @@ async function doResolve(id) {
   } catch (e) { toast(e.message, 'err') }
 }
 
+/** 用同内容的健康副本修复损坏文件（issueIds 为空 = 修复全部可修复问题文件） */
+async function doRepair(issueIds = null) {
+  const n = issueIds ? issueIds.length : issueTotal.value
+  if (!n) return
+  const ok = await confirmDialog(
+    issueIds ? t('int.repair') : t('int.repairAll'),
+    issueIds ? t('int.repairHint') : t('int.repairAllHint', { n }),
+    { danger: true })
+  if (!ok) return
+  try {
+    busy.value = true
+    await integrityRepair(issueIds ? { issue_ids: issueIds } : {})
+    startPoll()
+  } catch (e) { toast(e.message, 'err') } finally { busy.value = false }
+}
+
 async function doConsolidate(g, action) {
   const n = g.files.length - 1
   const desc = t('int.consolidateHint', { n: n, size: fmtSize(g.wasted_bytes),
@@ -171,6 +188,9 @@ onBeforeUnmount(stopPoll)
           <button class="btn tiny ghost" :disabled="busy || running" @click="doStart('probe')">{{ $t('int.probeGo') }}</button>
           <button class="btn tiny ghost" :disabled="busy || running" @click="doStart('decode')">{{ $t('int.decodeGo') }}</button>
           <button class="btn tiny ghost" :disabled="busy || running" @click="doStart('hash', true)">{{ $t('int.rebaseline') }}</button>
+          <button class="btn tiny ghost" :disabled="busy || running || !issueTotal"
+                  :title="$t('int.repairAllHint', { n: issueTotal })"
+                  @click="doRepair(null)">{{ $t('int.repairAll') }}</button>
         </div>
         <p class="hint">{{ $t('int.modeHint') }}</p>
 
@@ -215,8 +235,12 @@ onBeforeUnmount(stopPoll)
               <span v-if="it.resolved_at"> · {{ $t('int.resolved') }}</span>
             </div>
           </div>
-          <button v-if="!it.resolved_at" class="btn tiny ghost" :disabled="busy || running"
-                  @click="doResolve(it.id)">{{ $t('int.resolve') }}</button>
+          <div v-if="!it.resolved_at" class="hstack">
+            <button class="btn tiny ghost" :disabled="busy || running" :title="$t('int.repairHint')"
+                    @click="doRepair([it.id])">{{ $t('int.repair') }}</button>
+            <button class="btn tiny ghost" :disabled="busy || running"
+                    @click="doResolve(it.id)">{{ $t('int.resolve') }}</button>
+          </div>
         </div>
       </div>
     </div>
@@ -257,8 +281,8 @@ onBeforeUnmount(stopPoll)
       <div class="panel-body">
         <div v-for="b in batches" :key="b.id" class="int-batch">
           <div>
-            <strong>{{ b.action === 'hardlink' ? $t('int.hardlinkGo') : $t('int.deleteGo') }}</strong>
-            <span class="hint"> · {{ b.created_at }} · {{ b.count }} {{ $t('int.files') }} · {{ fmtSize(b.freed_bytes) }}</span>
+            <strong>{{ b.action === 'hardlink' ? $t('int.hardlinkGo') : (b.action === 'repair' ? $t('int.repair') : $t('int.deleteGo')) }}</strong>
+            <span class="hint"> · {{ b.created_at }} · {{ b.count }} {{ $t('int.files') }}<template v-if="b.action !== 'repair'"> · {{ fmtSize(b.freed_bytes) }}</template></span>
           </div>
           <button v-if="!b.undone_at" class="btn tiny ghost" :disabled="busy || running" @click="doUndo(b)">
             {{ $t('int.undo') }}

@@ -520,6 +520,7 @@ def _startup() -> None:
     _start_subscription_scan()
     _start_auto_backup()
     _start_capacity_snapshot()
+    _start_cold_auto()
     _start_integrity_scan()
     # 目录监控：下载目录一有新文件就自动增量扫描（library.watch_enabled 控制）
     try:
@@ -717,11 +718,32 @@ def _start_capacity_snapshot() -> None:
             try:
                 if capacity.schedule_should_run():
                     capacity.snapshot()
+                capacity.alert_check()
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(300)      # 5 分钟醒一次，snapshot_hour 窗口内只记一次
 
     threading.Thread(target=_loop, name="capacity-snapshot", daemon=True).start()
+
+
+def _start_cold_auto() -> None:
+    """定时自动冷归档：按 archive.auto.cron 生成候选计划并执行（默认关闭）。"""
+    import threading
+
+    from . import cold_archive
+
+    def _loop() -> None:
+        time.sleep(110)
+        while True:
+            try:
+                if cold_archive.schedule_should_run():
+                    cold_archive.auto_start()
+                    cold_archive.mark_ran()
+            except Exception:  # noqa: BLE001 后台任务不因单轮失败退出
+                pass
+            time.sleep(45)
+
+    threading.Thread(target=_loop, name="cold-auto", daemon=True).start()
 
 
 def _start_integrity_scan() -> None:
