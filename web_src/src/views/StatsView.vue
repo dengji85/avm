@@ -16,7 +16,6 @@ const activeTab = ref('overview')
 const STATS_TABS = [
   ['overview', 'stats.tabOverview'],
   ['library', 'stats.tabLibrary'],
-  ['taste', 'stats.tabTaste'],
   ['activity', 'stats.tabActivity'],
 ]
 /* 已离库：删除影片前写入的历史快照，统计用（影片不在库也仍然成立） */
@@ -1070,7 +1069,7 @@ async function exportMonthlyReport() {
       </div>
 
       <!-- 最爱榜单 -->
-      <div class="tab-pane" v-show="activeTab==='taste'">
+      <div class="tab-pane" v-show="activeTab==='library'">
         <section class="card panel">
           <div class="panel-head">
             <h2>{{ $t('stats.favTop') }}</h2>
@@ -1125,7 +1124,7 @@ async function exportMonthlyReport() {
       </div>
 
       <!-- 趣味榜单 -->
-      <div class="tab-pane" v-show="activeTab==='taste'">
+      <div class="tab-pane" v-show="activeTab==='library'">
         <section class="card panel">
           <div class="panel-head"><h2>{{ $t('stats.funTop') }}</h2></div>
           <div class="fun-grid">

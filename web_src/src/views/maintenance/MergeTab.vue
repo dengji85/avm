@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { mergeCandidates, mergeMovie, mergeLogs, mergeUndo } from '../../api.js'
+import { mergeCandidates, mergeMovie, mergeLogs, mergeUndo, getPhashDup } from '../../api.js'
 import { toast, confirmDialog, fmtSize } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 
@@ -9,6 +9,19 @@ const logsList = ref([])
 const picks = reactive({})
 const busy = ref('')
 const loading = ref(false)
+/* 封面相似候选（pHash）：按需扫描，和同番号/同标题候选共用同一套合并操作 */
+const phash = ref(null)
+const phashGroups = ref([])
+const phashLoading = ref(false)
+const phashThreshold = ref(10)
+
+function seedPicks(list) {
+  list.forEach((g) => {
+    if (!picks[g.key] || !g.movies.some((m) => m.id === picks[g.key])) {
+      picks[g.key] = g.movies[0].id
+    }
+  })
+}
 
 async function load() {
   loading.value = true
@@ -16,12 +29,24 @@ async function load() {
     const [c, l] = await Promise.all([mergeCandidates(), mergeLogs(30)])
     groups.value = c.groups || []
     logsList.value = l.items || []
-    groups.value.forEach((g) => {
-      if (!picks[g.key] || !g.movies.some((m) => m.id === picks[g.key])) {
-        picks[g.key] = g.movies[0].id
-      }
-    })
+    seedPicks(groups.value)
+    seedPicks(phashGroups.value)
   } catch (e) { toast(e.message, 'err') } finally { loading.value = false }
+}
+
+async function runPhash() {
+  phashLoading.value = true
+  try {
+    const r = await getPhashDup({ threshold: phashThreshold.value })
+    phash.value = r
+    phashGroups.value = (r.groups || []).map((g) => ({
+      key: g.key,
+      reason: 'phash',
+      distance: g.distance,
+      movies: g.items || [],
+    }))
+    seedPicks(phashGroups.value)
+  } catch (e) { toast(e.message, 'err') } finally { phashLoading.value = false }
 }
 
 async function doMerge(g) {
@@ -45,6 +70,7 @@ async function doMerge(g) {
     toast(t('merge.done', { n: sources.length }), 'ok')
     delete picks[g.key]
     await load()
+    if (phash.value) await runPhash()
   } catch (e) { toast(e.message, 'err') } finally { busy.value = '' }
 }
 
@@ -56,6 +82,7 @@ async function doUndo(item) {
     await mergeUndo(item.id)
     toast(t('merge.undone'), 'ok')
     await load()
+    if (phash.value) await runPhash()
   } catch (e) { toast(e.message, 'err') } finally { busy.value = '' }
 }
 
@@ -74,7 +101,8 @@ onMounted(load)
         <p v-if="!groups.length" class="hint">{{ $t('merge.none') }}</p>
         <div v-for="g in groups" :key="g.key" class="mg-group">
           <div class="mg-group-head">
-            <strong class="ellipsis">{{ g.reason === 'code' ? g.key : g.key }}</strong>
+            <span class="badge">{{ g.reason === 'code' ? $t('merge.reasonCode') : $t('merge.reasonTitle') }}</span>
+            <strong class="ellipsis" :title="g.key">{{ g.key }}</strong>
             <span class="badge">{{ g.movies.length }}</span>
             <span class="spacer"></span>
             <button class="btn tiny primary" :disabled="!!busy"
@@ -88,6 +116,50 @@ onMounted(load)
             <span v-if="Number(picks[g.key]) === m.id" class="badge ok">{{ $t('merge.keep') }}</span>
           </label>
         </div>
+      </div>
+    </div>
+
+    <!-- 封面相似（pHash） -->
+    <div class="panel">
+      <div class="panel-head">
+        {{ $t('maint.phashTitle') }}
+        <span class="sub">{{ $t('maint.phashSub') }}</span>
+        <div class="spacer"></div>
+        <select v-model.number="phashThreshold" class="sel sm ph-thr" @change="runPhash()">
+          <option :value="6">{{ $t('maint.phashStrict') }}</option>
+          <option :value="10">{{ $t('maint.phashNormal') }}</option>
+          <option :value="14">{{ $t('maint.phashLoose') }}</option>
+        </select>
+        <button class="btn tiny" :disabled="phashLoading" @click="runPhash()">
+          {{ phashLoading ? $t('maint.checking') : (phash ? $t('maint.rerunDetect') : $t('maint.phashDetect')) }}
+        </button>
+      </div>
+      <div class="panel-body">
+        <p class="hint">{{ $t('maint.phashHint') }}</p>
+        <p v-if="!phash && !phashLoading" class="hint">{{ $t('maint.phashClick') }}</p>
+        <div v-else-if="phashLoading" class="empty compact"><span class="spinner large"></span></div>
+        <template v-else>
+          <p class="hint">{{ $t('maint.phashResult', { g: phash.count || 0, n: phash.hashed || 0 }) }}</p>
+          <p v-if="!phashGroups.length" class="hint">{{ $t('maint.phashNone') }}</p>
+          <div v-for="g in phashGroups" :key="g.key" class="mg-group">
+            <div class="mg-group-head">
+              <span class="badge">{{ $t('merge.reasonPhash') }}</span>
+              <strong class="ellipsis">{{ $t('maint.phashGroupHead', { n: g.movies.length, d: g.distance }) }}</strong>
+              <span class="spacer"></span>
+              <button class="btn tiny primary" :disabled="!!busy" @click="doMerge(g)">{{ $t('merge.mergeBtn') }}</button>
+            </div>
+            <label v-for="m in g.movies" :key="m.id" class="mg-row" :class="{ on: Number(picks[g.key]) === m.id }">
+              <input type="radio" :name="'merge-ph-' + g.key" :value="m.id" v-model.number="picks[g.key]" />
+              <span class="badge code">{{ m.code || '—' }}</span>
+              <span class="ellipsis mg-title" :title="m.title">{{ m.title || '' }}</span>
+              <span class="hint">{{ fmtSize(m.size || 0) }} · #{{ m.id }}</span>
+              <span v-if="Number(picks[g.key]) === m.id" class="badge ok">{{ $t('merge.keep') }}</span>
+            </label>
+          </div>
+          <p v-if="phash.missing || phash.failed" class="hint">
+            {{ $t('maint.phashSkipped', { m: phash.missing || 0, f: phash.failed || 0 }) }}
+          </p>
+        </template>
       </div>
     </div>
 
@@ -127,4 +199,5 @@ onMounted(load)
 .mg-title { flex: 1; min-width: 120px; color: var(--c-text-2); }
 .mg-log { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--c-line); border-radius: 8px; background: var(--c-surface-2); }
 .mg-log-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ph-thr { max-width: 120px; }
 </style>

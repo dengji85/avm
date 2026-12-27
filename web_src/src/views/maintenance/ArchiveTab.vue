@@ -173,9 +173,6 @@ onBeforeUnmount(stopPoll)
           <div class="arc-stat"><strong>{{ fmtSize(cap.totals.free_bytes) }}</strong><span>{{ $t('maint.arcFree') }}</span></div>
           <div class="arc-stat"><strong>{{ cap.totals.title_count || 0 }}</strong><span>{{ $t('maint.arcTitles') }}</span></div>
         </div>
-        <div v-if="cap.redundancy && cap.redundancy.groups" class="hint arc-dup">
-          {{ $t('maint.arcDupHint', { n: cap.redundancy.groups, size: fmtSize(cap.redundancy.wasted_bytes) }) }}
-        </div>
         <div class="hstack arc-ops">
           <button class="btn tiny ghost" :disabled="busy" @click="doSnapshot">{{ $t('maint.arcSnapBtn') }}</button>
           <span v-if="cap.cold && cap.cold.offline && cap.cold.offline.length" class="hint arc-warn">

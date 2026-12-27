@@ -2,11 +2,11 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import {
   getHashCheck, integrityState, integrityStart, integrityCancel,
-  integrityIssues, integrityResolve, integrityDuplicates, integrityConsolidate,
+  integrityIssues, integrityResolve,
   integrityBatches, integrityUndo, integritySchedulePreview, getConfig, putConfig,
   integrityRepair,
 } from '../../api.js'
-import { toast, confirmDialog, fmtSize } from '../../utils.js'
+import { toast, confirmDialog } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 
 const loading = ref(false)
@@ -17,7 +17,6 @@ const job = reactive({ running: false, percent: 0, message: '', phase: '', actio
 const issueList = ref([])
 const issueCounts = reactive({})
 const showResolved = ref(false)
-const groups = ref([])
 const batches = ref([])
 const sched = reactive({ enabled: false, cron: '0 4 * * 0', mode: 'verify', notify_on_issues: true })
 const cronPreview = ref([])
@@ -30,22 +29,21 @@ const ISSUE_LABELS = {
   io_error: 'int.kindIo', size_changed: 'int.kindSize', consolidate_fail: 'int.kindConsol',
 }
 function kindLabel(k) { return t(ISSUE_LABELS[k] || k) }
-function shortHash(h) { return String(h || '').slice(0, 12) }
 
 async function load() {
   loading.value = true
   try {
-    const [o, i, d, b, c] = await Promise.all([
+    const [o, i, b, c] = await Promise.all([
       getHashCheck(), integrityIssues({ unresolved_only: !showResolved.value, limit: 100 }),
-      integrityDuplicates(), integrityBatches(30), getConfig(),
+      integrityBatches(40), getConfig(),
     ])
     Object.assign(stat, o)
     Object.assign(job, o.job || {})
     issueList.value = i.items || []
     Object.keys(issueCounts).forEach((k) => delete issueCounts[k])
     Object.assign(issueCounts, i.counts || {})
-    groups.value = d.groups || []
-    batches.value = b.items || []
+    // 副本整合批次归「重复清理 → 重复文件」，这里只显示坏片修复批次
+    batches.value = (b.items || []).filter((x) => x.action === 'repair')
     Object.assign(sched, c.integrity || sched)
     if (running.value) startPoll()
   } catch (e) { toast(e.message, 'err') } finally { loading.value = false }
@@ -121,21 +119,6 @@ async function doRepair(issueIds = null) {
   } catch (e) { toast(e.message, 'err') } finally { busy.value = false }
 }
 
-async function doConsolidate(g, action) {
-  const n = g.files.length - 1
-  const desc = t('int.consolidateHint', { n: n, size: fmtSize(g.wasted_bytes),
-    keep: g.files.find((f) => f.id === g.keep_file_id)?.path || '' })
-  const ok = await confirmDialog(
-    action === 'hardlink' ? t('int.hardlinkGo') : t('int.deleteGo'), desc, { danger: action === 'delete' })
-  if (!ok) return
-  try {
-    busy.value = true
-    await integrityConsolidate({ action, groups: [{ keep_file_id: g.keep_file_id,
-      remove_file_ids: g.files.filter((f) => f.id !== g.keep_file_id).map((f) => f.id) }] })
-    startPoll()
-  } catch (e) { toast(e.message, 'err') } finally { busy.value = false }
-}
-
 async function doUndo(b) {
   const ok = await confirmDialog(t('int.undo'), t('int.undoHint', { n: b.count }), { danger: true })
   if (!ok) return
@@ -174,8 +157,6 @@ onBeforeUnmount(stopPoll)
         <div class="int-stats">
           <div class="int-stat"><strong>{{ stat.hashed_files }} / {{ stat.total_files }}</strong><span>{{ $t('int.hashed') }}（{{ stat.coverage }}%）</span></div>
           <div class="int-stat"><strong>{{ issueTotal }}</strong><span>{{ $t('int.issues') }}</span></div>
-          <div class="int-stat"><strong>{{ stat.dup_groups }}</strong><span>{{ $t('int.dupGroups') }}</span></div>
-          <div class="int-stat"><strong>{{ fmtSize(stat.reclaimable_bytes) }}</strong><span>{{ $t('int.reclaimable') }}</span></div>
         </div>
         <div v-if="running" class="int-progress">
           <div class="int-bar"><i :style="{ width: Math.max(0, Math.min(100, Number(job.percent) || 0)) + '%' }"></i></div>
@@ -245,44 +226,14 @@ onBeforeUnmount(stopPoll)
       </div>
     </div>
 
-    <!-- 完全同内容副本 -->
+    <!-- 修复批次 -->
     <div class="panel">
-      <div class="panel-head">
-        {{ $t('int.dupTitle') }} <span class="sub">{{ $t('int.dupSub') }}</span>
-      </div>
-      <div class="panel-body">
-        <p v-if="!groups.length" class="hint">{{ $t('int.noDups') }}</p>
-        <div v-for="(g, gi) in groups" :key="gi" class="int-group">
-          <div class="int-group-head">
-            <strong>{{ shortHash(g.hash) }} · {{ fmtSize(g.size) }} × {{ g.files.length }}</strong>
-            <span class="hint">{{ $t('int.groupSave') }} {{ fmtSize(g.wasted_bytes) }}
-              · {{ g.same_volume ? $t('int.sameVol') : $t('int.crossVol') }}</span>
-          </div>
-          <div v-for="f in g.files" :key="f.id" class="int-file">
-            <span v-if="f.id === g.keep_file_id" class="badge ok">{{ $t('int.keep') }}</span>
-            <span v-else class="badge">{{ $t('int.dup') }}</span>
-            <span class="int-code">{{ f.code || '—' }}</span>
-            <span class="ellipsis" :title="f.path">{{ f.path }}</span>
-          </div>
-          <div class="hstack int-acts">
-            <button class="btn tiny primary" :disabled="busy || running || !g.same_volume"
-                    :title="g.same_volume ? '' : $t('int.crossVolHint')"
-                    @click="doConsolidate(g, 'hardlink')">{{ $t('int.hardlinkGo') }}</button>
-            <button class="btn tiny danger" :disabled="busy || running"
-                    @click="doConsolidate(g, 'delete')">{{ $t('int.deleteGo') }}</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 整合批次 -->
-    <div class="panel">
-      <div class="panel-head">{{ $t('int.batches') }}</div>
+      <div class="panel-head">{{ $t('int.repairBatches') }}</div>
       <div class="panel-body">
         <div v-for="b in batches" :key="b.id" class="int-batch">
           <div>
-            <strong>{{ b.action === 'hardlink' ? $t('int.hardlinkGo') : (b.action === 'repair' ? $t('int.repair') : $t('int.deleteGo')) }}</strong>
-            <span class="hint"> · {{ b.created_at }} · {{ b.count }} {{ $t('int.files') }}<template v-if="b.action !== 'repair'"> · {{ fmtSize(b.freed_bytes) }}</template></span>
+            <strong>{{ $t('int.repair') }}</strong>
+            <span class="hint"> · {{ b.created_at }} · {{ b.count }} {{ $t('int.files') }}</span>
           </div>
           <button v-if="!b.undone_at" class="btn tiny ghost" :disabled="busy || running" @click="doUndo(b)">
             {{ $t('int.undo') }}

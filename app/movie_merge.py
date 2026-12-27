@@ -20,7 +20,14 @@ from .db import db, query_all, query_one
 # ------------------------------------------------------------------ 候选
 
 def duplicate_groups() -> Dict[str, Any]:
-    """疑似重复的影片分组：先按番号归一（code_norm），再按规范化标题补充。"""
+    """疑似重复的影片分组。
+
+    两组规则：
+    - **同番号**：归一后的 ``code_norm`` 相同，强候选；
+    - **同标题**：仅当该标题下没有多个不同番号时才参与，避免把系列名 / 通用名
+      （如「TayTO AVS Museum 01」「NOWATERMARK」）下的不同作品误并；没有番号的
+      记录可以靠标题与同标题的单条有番号记录归到一组。
+    """
     with db() as conn:
         rows = query_all(
             conn,
@@ -28,35 +35,68 @@ def duplicate_groups() -> Dict[str, Any]:
             "  (SELECT COUNT(*) FROM movie_files f WHERE f.movie_id = m.id "
             "   AND COALESCE(f.missing,0) = 0 AND COALESCE(f.kind,'local') <> 'online') AS files "
             "FROM movies m WHERE COALESCE(m.archived_at,'') = '' ORDER BY m.id")
-    seen: set = set()
-    groups: List[Dict[str, Any]] = []
-
-    def add(ids: List[int], reason: str, key: str) -> None:
-        if len(ids) < 2:
-            return
-        sig = frozenset(ids)
-        if sig in seen:
-            return
-        seen.add(sig)
-        items = [dict(m) for m in by_id.values() if int(m["id"]) in sig]
-        items.sort(key=lambda x: int(x["id"]))
-        groups.append({"key": key, "reason": reason, "movies": items})
-
     by_id = {int(r["id"]): r for r in rows}
+    parent = {mid: mid for mid in by_id}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
     by_code: Dict[str, List[int]] = {}
     for r in rows:
         cn = str(r.get("code_norm") or "").strip()
         if cn:
             by_code.setdefault(cn, []).append(int(r["id"]))
-    for cn, ids in sorted(by_code.items()):
-        add(ids, "code", cn)
+    for ids in by_code.values():
+        for other in ids[1:]:
+            union(ids[0], other)
+
+    title_of: Dict[int, str] = {}
     by_title: Dict[str, List[int]] = {}
     for r in rows:
         t = " ".join(str(r.get("title") or "").lower().split())
         if len(t) >= 4:
             by_title.setdefault(t, []).append(int(r["id"]))
-    for t, ids in sorted(by_title.items()):
-        add(ids, "title", t[:60])
+    for t, ids in by_title.items():
+        # 同标题下出现两个及以上不同番号：视为系列 / 通用标题，不合并
+        codes = {str(by_id[i].get("code_norm") or "").strip() for i in ids}
+        codes.discard("")
+        if len(codes) > 1:
+            continue
+        for i in ids:
+            title_of[i] = t
+            union(ids[0], i)
+
+    components: Dict[int, List[int]] = {}
+    for mid in by_id:
+        components.setdefault(find(mid), []).append(mid)
+
+    groups: List[Dict[str, Any]] = []
+    for comp in components.values():
+        if len(comp) < 2:
+            continue
+        comp.sort()
+        dup_codes = sorted({
+            str(by_id[i].get("code_norm") or "").strip()
+            for i in comp
+            if str(by_id[i].get("code_norm") or "").strip()
+            and len(by_code.get(str(by_id[i].get("code_norm") or "").strip(), [])) >= 2
+        })
+        if dup_codes:
+            reason, key = "code", ",".join(dup_codes)
+        else:
+            titles = [title_of[i] for i in comp if title_of.get(i)]
+            reason = "title"
+            key = (max(titles, key=titles.count) if titles else "")[:60]
+        items = [dict(by_id[i]) for i in comp]
+        groups.append({"key": key, "reason": reason, "movies": items})
     groups.sort(key=lambda g: -len(g["movies"]))
     return {"ok": True, "groups": groups, "count": len(groups)}
 

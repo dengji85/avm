@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
-import { missingOverview, resolveMissing, archiveList, restoreArchived, coverThumbUrl } from '../../api.js'
+import { missingOverview, resolveMissing, archiveList, restoreArchived, coverThumbUrl, checkMissing } from '../../api.js'
 import { toast, confirmDialog } from '../../utils.js'
 import { t } from '../../i18n/index.js'
 
@@ -23,6 +23,20 @@ async function load() {
   loading.value = true
   try { data.value = await missingOverview() } catch (e) { toast(e.message, 'err') } finally { loading.value = false }
 }
+const checkMissingBusy = ref(false)
+async function runCheckMissing() {
+  checkMissingBusy.value = true
+  try {
+    const r = await checkMissing()
+    const extra = []
+    if (r.restored) extra.push(t('maint.checkMissingRestored', { n: r.restored }))
+    if (r.skipped_offline) extra.push(t('maint.checkMissingSkipped', { n: r.skipped_offline }))
+    const base = t('maint.checkMissingDone', { n: r.checked || 0, m: r.marked || 0 })
+    toast(extra.length ? `${base} · ${extra.join('，')}` : base, 'ok')
+    await load()
+  } catch (e) { toast(e.message, 'err') } finally { checkMissingBusy.value = false }
+}
+
 async function loadArchive() {
   archLoading.value = true
   try { arch.value = await archiveList({ size: 100 }) } catch (e) { toast(e.message, 'err') } finally { archLoading.value = false }
@@ -110,9 +124,14 @@ onMounted(load)
           {{ $t('maint.missArchivedTab') }} <b>{{ (arch && arch.total) || 0 }}</b>
         </button>
       </div>
-      <button class="btn tiny" :disabled="loading" @click="tab === 'archive' ? loadArchive() : load()">
-        {{ loading || archLoading ? $t('maint.checking') : $t('maint.missRefresh') }}
-      </button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn tiny" :disabled="checkMissingBusy" @click="runCheckMissing">
+          {{ checkMissingBusy ? $t('maint.checking') : $t('maint.checkMissing') }}
+        </button>
+        <button class="btn tiny" :disabled="loading" @click="tab === 'archive' ? loadArchive() : load()">
+          {{ loading || archLoading ? $t('maint.checking') : $t('maint.missRefresh') }}
+        </button>
+      </div>
     </div>
 
     <div class="panel-body">

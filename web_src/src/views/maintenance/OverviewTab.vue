@@ -45,7 +45,9 @@ function goTodo(t) {
     state.q = ''; state.page = 1
     state.view = 'gallery'
   } else {
-    state.view = 'maintenance'; state.maintTab = 'storage'
+    state.view = 'maintenance'
+    state.maintTab = t.key === 'missing_files' ? 'missing'
+      : (t.key === 'duplicates' ? 'files' : 'storage')
   }
 }
 
@@ -161,7 +163,7 @@ onMounted(() => { loadSummary(); loadTasks() })
           <div v-if="downRoots.length" class="ov-roots">
             <span>⚠ {{ $t('maint.rootsDown', { n: downRoots.length }) }}</span>
             <span class="ov-roots-hint">{{ $t('maint.rootsDownHint') }}</span>
-            <button class="link-btn" @click="state.view = 'maintenance'; state.maintTab = 'storage'">{{ $t('maint.rootRecheck') }} →</button>
+            <button class="link-btn" @click="state.view = 'maintenance'; state.maintTab = 'missing'">{{ $t('maint.rootRecheck') }} →</button>
           </div>
           <div class="todo-grid">
             <button v-for="t in todos" :key="t.key" class="todo" :class="{ zero: !t.n }" @click="goTodo(t)">
