@@ -146,15 +146,28 @@ def _save_persisted() -> None:
         pass
 
 
-def session_cookie(sid: str, https: bool, idle_days: int) -> str:
+def session_cookie(sid: str, https: bool, idle_days: int,
+                   abs_days: int = 0) -> str:
     """构造会话 Cookie 的 Set-Cookie 值。
 
     HttpOnly（JS 读不到，防 XSS 窃取）+ SameSite=Lax（拦跨站 POST 形式的 CSRF）；
     HTTPS 下追加 Secure。登录与「URL 令牌换会话」共用，避免两处写法不一致。
+
+    浏览器侧 ``Max-Age`` 必须覆盖服务端会话的**最长可能寿命**（绝对超时），
+    不能只写空闲超时：服务端每次请求都会滑动续期空闲时间，但 Cookie 的
+    Max-Age 只在签发时设置一次，若写成 idle_days，登录满 7 天后浏览器就会
+    丢掉仍然有效的会话 Cookie —— 表现为「新开标签又要输访问令牌」。
+    绝对超时为 0（永不过期）时给浏览器上限（400 天），实际有效期仍由服务端控制。
     """
-    parts = ["%s=%s" % (SESSION_COOKIE, sid), "Path=/", "HttpOnly", "SameSite=Lax"]
-    if idle_days > 0:
-        parts.append("Max-Age=%d" % (idle_days * 86400))
+    try:
+        days = int(abs_days or 0)
+    except (TypeError, ValueError):
+        days = 0
+    if days <= 0:
+        days = 400
+    max_age = min(days, 400) * 86400
+    parts = ["%s=%s" % (SESSION_COOKIE, sid), "Path=/", "HttpOnly", "SameSite=Lax",
+             "Max-Age=%d" % max_age]
     if https:
         parts.append("Secure")
     return "; ".join(parts)

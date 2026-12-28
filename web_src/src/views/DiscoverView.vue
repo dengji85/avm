@@ -62,10 +62,11 @@ const hero = computed(() =>
 const heroImg = computed(() => {
   const m = hero.value
   if (!m) return ''
-  const f = heroFrames[m.id]
-  if (f && f.hero && heroFallback.value === 0) return f.hero
-  if (heroFallback.value === 1) return `/api/fanart/${m.id}`
-  return `/api/cover/${m.id}`
+  // 默认始终先显示封面原图：抽帧只用于「自动预览」轮播，不让首屏大图依赖抽帧
+  // 文件是否齐全 / 请求是否及时，否则抽帧缺失或慢机器上首屏会长时间全黑。
+  if (heroFallback.value === 0) return `/api/cover/${m.id}`
+  if (heroFallback.value === 1 && m.fanart) return `/api/fanart/${m.id}`
+  return ''
 })
 const heroFrameList = computed(() => {
   const m = hero.value
@@ -80,9 +81,20 @@ const heroSrc = computed(() => {
   }
   return heroImg.value
 })
-function onHeroError() {
-  if (previewing.value) return   // 预览帧偶发失败不影响整体
-  heroFallback.value = heroFallback.value < 2 ? heroFallback.value + 1 : 0
+function onHeroError(e) {
+  const m = hero.value
+  if (!m) return
+  const failed = (e && e.target && (e.target.getAttribute('src') || e.target.src)) || ''
+  const frames = (heroFrames[m.id] && heroFrames[m.id].frames) || []
+  if (failed && frames.includes(failed)) {
+    // 抽帧加载失败：立刻停掉轮播并清掉该片帧列表，退到静态封面，避免黑屏卡住
+    stopPreview()
+    heroFrames[m.id] = { ...(heroFrames[m.id] || {}), hero: '', frames: [] }
+    return
+  }
+  // 静态封面失败：有背景图就换背景图，否则退到占位渐变（不循环重试同一地址）
+  if (heroFallback.value === 0 && m.fanart) { heroFallback.value = 1; return }
+  if (heroFallback.value < 2) heroFallback.value = 2
 }
 function stopPreview() {
   previewing.value = false
@@ -289,12 +301,15 @@ const rows = computed(() => {
 
 /* ---------------- 数据 ---------------- */
 const toUrl = (u) => (String(u).startsWith('/api') ? String(u) : '/api' + u)
+let heroSeq = 0
+let heroAuthBlocked = false   // 首屏是否因未登录 / 隐私锁定（401 / 423）没拉到数据
 
 async function loadFrames(m) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       // 直接用同源 fetch：与浏览器里手动请求完全一致，避免封装层差异
       const res = await fetch(`/api/movies/${m.id}/previews`, { credentials: 'same-origin' })
+      if (res.status === 401 || res.status === 423) heroAuthBlocked = true
       const p = res.ok ? await res.json() : null
       const urls = ((p && p.urls) || []).map(toUrl)
       if (urls.length) {
@@ -315,19 +330,29 @@ async function loadFrames(m) {
 }
 
 async function loadHero(seed = 0) {
+  const seq = ++heroSeq
+  heroAuthBlocked = false
   heroLoading.value = true
   let list = []
   try {
     // 多拉一些候选，好从中优先挑「刮削过 + 可播」的片，避免空壳占位图进首屏
     const r = await getRecommend({ limit: 60, exclude_watched: false, seed })
     list = (r.items || [])
-  } catch (e) { list = [] }
+  } catch (e) {
+    list = []
+    if (e && (e.code === 'LOCKED' || e.code === 'NO_TOKEN')) heroAuthBlocked = true
+  }
+  if (seq !== heroSeq) return
   if (!list.length) {
     try {
       const r = await listMovies({ tl: contentLang(), sort: 'rating_desc', page: 1, page_size: 12 })
       list = r.items || []
-    } catch (e) { list = [] }
+    } catch (e) {
+      list = []
+      if (e && (e.code === 'LOCKED' || e.code === 'NO_TOKEN')) heroAuthBlocked = true
+    }
   }
+  if (seq !== heroSeq) return
   // 候选池分层：刮削过（有封面）且有文件可播的优先，其次刮削过的，
   // 无封面的空壳片排最后——它们只有占位图，进首屏很难看。
   // 每层内部保持 seed 的推荐顺序，换一批仍会换出不同内容。
@@ -350,23 +375,29 @@ async function loadHero(seed = 0) {
   // 只等首屏这 8 部的帧，分批并发（一次全打过去容易有请求失败）
   for (let i = 0; i < first8.length; i += 3) {
     await Promise.all(first8.slice(i, i + 3).map((m) => loadFrames(m)))
+    if (seq !== heroSeq) return
   }
-  // 有预览帧的片排前面（缩略条展示好看）；焦点优先级：
-  //   可播+有封面（能自动播真实视频）> 有帧片 > 其它，
-  // 这样首屏既好看又能自动播，空壳片不会成为主视觉。
-  const withFrames = first8.filter((m) => (heroFrames[m.id]?.frames || []).length >= 3)
-  const without = first8.filter((m) => (heroFrames[m.id]?.frames || []).length < 3)
+  // 有预览帧的片排前面（缩略条展示好看）；焦点优先选「有帧且可播/有封面」的，
+  // 否则首屏停在没抽帧的片上会不轮播（一直固定第一个视频）。
+  const ready = (m) => (heroFrames[m.id]?.frames || []).length >= 3
+  const withFrames = first8.filter(ready)
+  const without = first8.filter((m) => !ready(m))
   heroList.value = [...withFrames, ...without]
-  const focus = first8.find((m) => covered(m) && playable(m))
+  const focus = first8.find((m) => covered(m) && playable(m) && ready(m))
+    || first8.find((m) => covered(m) && ready(m))
     || withFrames[0]
+    || first8.find((m) => covered(m) && playable(m))
     || heroList.value[0]
   heroId.value = focus ? focus.id : null
+  heroFallback.value = 0
   heroLoading.value = false
   nextTick(() => {
+    if (seq !== heroSeq) return
     setupVideo(hero.value)
     schedulePreview()
   })
   pool.slice(8).forEach((m) => loadFrames(m).then(() => {
+    if (seq !== heroSeq) return
     if ((heroFrames[m.id]?.frames || []).length < 3) return
     const rest = heroList.value.filter((x) => x.id !== m.id)
     heroList.value = [m, ...rest].slice(0, 8)
@@ -570,6 +601,15 @@ async function refreshLibTotal() {
   } catch (e) { /* 离线时保留上次结果；首次失败也不误判为空库 */ }
 }
 
+/* 解锁 / 登录 / 数据变更后：刷新统计；如果首屏在锁定期间（423）或未登录（401）
+   没拉到数据 / 抽帧，必须重拉 hero，否则首屏大图会一直停在占位或黑屏。 */
+function refreshAfterUnlock() {
+  refreshLibTotal()
+  // 只有首屏确实因未登录/锁定没拉到数据，或初始为空，才重拉；普通任务完成触发的刷新不打扰焦点
+  if (!heroLoading.value && (heroAuthBlocked || !heroList.value.length)) loadHero(recSeed)
+  if (!facets.value || !Object.keys(facets.value).length) loadFacets()
+}
+
 function onKey(e) {
   const tag = ((e.target && e.target.tagName) || '').toLowerCase()
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select'
@@ -601,7 +641,7 @@ onMounted(() => {
   loadFacets()
   refreshLibTotal()
   window.addEventListener('keydown', onKey)
-  window.addEventListener('avm-refresh', refreshLibTotal)
+  window.addEventListener('avm-refresh', refreshAfterUnlock)
   nextTick(() => { if (rootEl.value) rootEl.value.addEventListener('scroll', onScroll, { passive: true }) })
 })
 onBeforeUnmount(() => {
@@ -610,7 +650,7 @@ onBeforeUnmount(() => {
   clearInterval(previewTimer)
   teardownVideo()
   window.removeEventListener('keydown', onKey)
-  window.removeEventListener('avm-refresh', refreshLibTotal)
+  window.removeEventListener('avm-refresh', refreshAfterUnlock)
   if (rootEl.value) rootEl.value.removeEventListener('scroll', onScroll)
 })
 // 扫描结束 / 清单隐藏后重新判断是否该显示起步清单

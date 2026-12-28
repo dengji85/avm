@@ -55,9 +55,10 @@ def _idle_abs(server: Dict[str, Any]) -> tuple:
     return max(0, idle), max(0, absd)
 
 
-def _set_session_cookie(response: Response, sid: str, https: bool, idle_days: int) -> None:
+def _set_session_cookie(response: Response, sid: str, https: bool,
+                        idle_days: int, abs_days: int = 0) -> None:
     """写入 HttpOnly 会话 Cookie，并顺手清掉旧版前端写入的长期令牌 Cookie。"""
-    response.headers.append("Set-Cookie", auth.session_cookie(sid, https, idle_days))
+    response.headers.append("Set-Cookie", auth.session_cookie(sid, https, idle_days, abs_days))
     # avm_token 是旧版本由前端 JS 写入、有效期长达一年的令牌，安全性差，升级后清除
     response.headers.append(
         "Set-Cookie",
@@ -123,7 +124,7 @@ def login(payload: Dict[str, Any], request: Request, response: Response) -> Dict
     idle, absd = _idle_abs(server)
     sid, info = auth.new_session(ip, ua, idle, absd)
     auth.audit("login", ip, ua, "登录成功", ok=True)
-    _set_session_cookie(response, sid, auth.is_https(request.scope), idle)
+    _set_session_cookie(response, sid, auth.is_https(request.scope), idle, absd)
     # 「记住此设备 30 天」：会话过期后自动续期，适合家用固定设备。
     # 设备记录同样只存指纹；换令牌 / 关闭两步验证 / 登出全部设备时统一吊销。
     remembered = False
@@ -386,16 +387,22 @@ def privacy_unlock(payload: Dict[str, Any], request: Request, response: Response
         update_config({"privacy": {
             "token_unlocks": int(privacy.get("token_unlocks") or 0) + 1}})
 
-    # 解锁成功顺手签发会话，避免「遮挡层解开后又弹访问令牌」的二次认证。
-    # · 访问令牌解锁：无论本机/远程都签发（令牌本身就是登录凭据）。
-    # · 快速解锁码解锁：只在本机签发。远程设备能触发锁定说明本来就有会话，
-    #   而 PIN 是弱凭据，不该当作远程登录凭据使用。
+    # 解锁成功顺手续签会话，避免「遮挡层解开后又弹访问令牌」的二次认证。
+    # · 已有有效会话：无论本机/远程都续期会话与浏览器 Cookie（滑动空闲时间，
+    #   并刷新 Cookie 的 Max-Age，避免登录满 N 天后浏览器单方面丢弃 Cookie）。
+    # · 访问令牌解锁：无论本机/远程都签发新会话（令牌本身就是登录凭据）。
+    # · 快速解锁码解锁且没有有效会话：只在本机签发。远程设备能触发锁定说明
+    #   本来就有会话，而 PIN 是弱凭据，不该当作远程登录凭据使用。
     sid = auth.cookie_value(request.scope, auth.SESSION_COOKIE)
     idle, absd = _idle_abs(server)
-    if by_token or auth.is_local_ip(ip):
-        if not (sid and auth.touch_session(sid, idle, absd)):
-            newsid, _info = auth.new_session(ip, ua, idle, absd)
-            _set_session_cookie(response, newsid, auth.is_https(request.scope), idle)
+    https = auth.is_https(request.scope)
+    existing = auth.touch_session(sid, idle, absd) if sid else None
+    if existing:
+        response.headers.append(
+            "Set-Cookie", auth.session_cookie(sid, https, idle, absd))
+    elif by_token or auth.is_local_ip(ip):
+        newsid, _info = auth.new_session(ip, ua, idle, absd)
+        _set_session_cookie(response, newsid, https, idle, absd)
 
     auth.audit("privacy-unlock", ip, ua, "已解锁")
     return {"ok": True, "locked": False}

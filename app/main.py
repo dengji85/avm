@@ -193,11 +193,13 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
         #    必须放在下面的公开白名单**之前** —— 首页本身是公开的，放后面这段永远不会执行。
         if (path in ("/", "/index.html") and _query_token(request.scope)
                 and _token_valid(request.scope, current_access_token())):
-            idle, _absd = _session_limits(server)
-            sid, _info = auth.new_session(ip, ua, idle, _absd)
+            idle, absd = _session_limits(server)
+            sid, _info = auth.new_session(ip, ua, idle, absd)
             auth.audit("login", ip, ua, "通过 URL 令牌换取会话", ok=True)
             resp = RedirectResponse("/", status_code=302)
-            resp.headers.append("Set-Cookie", auth.session_cookie(sid, auth.is_https(request.scope), idle))
+            resp.headers.append(
+                "Set-Cookie",
+                auth.session_cookie(sid, auth.is_https(request.scope), idle, absd))
             resp.headers.append("Set-Cookie",
                                 "%s=; Path=/; Max-Age=0; SameSite=Lax" % auth.COOKIE_TOKEN)
             return resp
@@ -207,11 +209,13 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
         link_code = _query_param(request.scope, "c")
         if path in ("/", "/index.html") and link_code:
             if auth.consume_login_link(link_code):
-                idle, _absd = _session_limits(server)
-                sid, _info = auth.new_session(ip, ua, idle, _absd)
+                idle, absd = _session_limits(server)
+                sid, _info = auth.new_session(ip, ua, idle, absd)
                 auth.audit("login", ip, ua, "通过一次性短链换取会话", ok=True)
                 resp = RedirectResponse("/", status_code=302)
-                resp.headers.append("Set-Cookie", auth.session_cookie(sid, auth.is_https(request.scope), idle))
+                resp.headers.append(
+                    "Set-Cookie",
+                    auth.session_cookie(sid, auth.is_https(request.scope), idle, absd))
                 resp.headers.append("Set-Cookie",
                                     "%s=; Path=/; Max-Age=0; SameSite=Lax" % auth.COOKIE_TOKEN)
                 return resp
@@ -250,7 +254,7 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
                     resp = RedirectResponse("/", status_code=302)
                     resp.headers.append(
                         "Set-Cookie",
-                        auth.session_cookie(nsid, auth.is_https(request.scope), idle0))
+                        auth.session_cookie(nsid, auth.is_https(request.scope), idle0, absd0))
                     return resp
                 totp_on = (bool(server.get("totp_enabled"))
                            and bool((server.get("totp_secret") or "").strip()))
@@ -313,7 +317,7 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
                     idle_d, absd_d = _session_limits(server)
                     nsid, _info = auth.new_session(ip, ua, idle_d, absd_d)
                     request.scope["avm_pending_session"] = (
-                        nsid, auth.is_https(request.scope), idle_d)
+                        nsid, auth.is_https(request.scope), idle_d, absd_d)
                     request.scope["avm_auth_type"] = "device"
                     request.scope["avm_session_ok"] = True   # 已续出真实会话，等同登录态
                     allowed = True
@@ -329,12 +333,9 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
                     # 表现为「输完令牌封面不显示，必须刷新页面」。
                     headers={"Cache-Control": "no-store"},
                 )
-                # 顺手清掉已失效的会话 Cookie：否则浏览器会一直带着作废的 sid 重试，
-                # 表现为「刷新 / 点开播放又要求输令牌」（重启、换实例之后尤其明显）。
-                resp.headers.append(
-                    "Set-Cookie",
-                    "%s=; Path=/; Max-Age=0; SameSite=Lax" % auth.SESSION_COOKIE,
-                )
+                # 这里不再顺手清掉会话 Cookie：多标签页 / 登录竞态下，一个携带旧
+                # Cookie 的请求晚到，会把刚签发的新会话 Cookie 一并删掉，表现为
+                # 「刚登录完又要求输访问令牌」。失效 Cookie 由下一次登录覆盖即可。
                 return resp
 
         # 5) 隐私锁定（状态在服务端）：除解锁相关接口外一律拒绝。
@@ -360,9 +361,9 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
         # 受信设备自动续期时补发会话 Cookie（放在响应上，客户端下次直接带会话）
         pending = request.scope.get("avm_pending_session")
         if pending:
-            nsid, https_flag, idle_d = pending
+            nsid, https_flag, idle_d, absd_d = pending
             response.headers.append(
-                "Set-Cookie", auth.session_cookie(nsid, https_flag, idle_d))
+                "Set-Cookie", auth.session_cookie(nsid, https_flag, idle_d, absd_d))
         return response
 
 

@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -85,21 +86,41 @@ THUMB_DIR = COVER_DIR / ".thumbs"
 THUMB_WIDTHS = (120, 160, 240, 360, 400, 480, 720, 960)
 _THUMB_LOCK = threading.Lock()
 
+# 封面派生图（竖版海报 / 缩略图）后台单线程队列：
+# 首页一屏会触发几十张图的派生，ARM / NAS 上若在请求线程里现算或一次性占满
+# 短任务池，会把 CPU 与请求队列堵死，表现就是封面迟迟不出来、首屏一直转。
+# 请求线程只返回现有图（原图可立即用），派生任务各自串行在后台慢慢补。
+_POSTER_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="avm-poster")
+_THUMB_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="avm-thumb")
+_THUMB_BUSY: set[str] = set()
+_THUMB_FAILED: set[str] = set()
+_THUMB_BUSY_LOCK = threading.Lock()
 
-def thumb_path(cover_file: str, width: int, poster: bool = False) -> Optional[Path]:
+
+def _thumb_width(width: int) -> int:
+    try:
+        want = int(width or 0)
+    except (TypeError, ValueError):
+        return 0
+    if want <= 0:
+        return 0
+    return max((w for w in THUMB_WIDTHS if w <= want), default=THUMB_WIDTHS[0])
+
+
+def thumb_path(cover_file: str, width: int, poster: bool = False,
+               build: bool = True) -> Optional[Path]:
     """返回指定宽度的封面缩略图（不存在则生成）；源图本身不宽就原样返回。
 
     ``/api/cover?w=`` 用它把「按卡片宽度取图」做成真实行为：之前 w 只是
     URL 里的装饰，列表拿到的始终是全尺寸图，既费带宽也没解决清晰度问题。
     档位就近取整，避免任意宽度生成无穷多文件。
+
+    ``build=False`` 时只在缩略图已存在（或源图无需缩小）时返回路径，
+    缺失返回 None —— 由调用方转后台生成并先用原图顶替，避免请求线程阻塞。
     """
-    try:
-        want = int(width or 0)
-    except (TypeError, ValueError):
+    width = _thumb_width(width)
+    if width <= 0:
         return None
-    if want <= 0:
-        return None
-    width = max((w for w in THUMB_WIDTHS if w <= want), default=THUMB_WIDTHS[0])
     base = (poster_path(cover_file) if poster else None) or cover_path(cover_file)
     if base is None:
         return None
@@ -116,6 +137,8 @@ def thumb_path(cover_file: str, width: int, poster: bool = False) -> Optional[Pa
             return dst
     except OSError:
         pass
+    if not build:
+        return None
     with _THUMB_LOCK:
         try:
             if dst.exists() and dst.stat().st_mtime >= base.stat().st_mtime:
@@ -130,6 +153,41 @@ def thumb_path(cover_file: str, width: int, poster: bool = False) -> Optional[Pa
             return dst
         except Exception:
             return base
+
+
+def schedule_thumb(cover_file: str, width: int, poster: bool = False) -> bool:
+    """把缩略图生成丢到后台单线程队列（调用前应已确认当前缩略图缺失）。"""
+    key = "%s|%d|%d" % (str(cover_file or "").strip(), _thumb_width(width), 1 if poster else 0)
+    if key.startswith("|"):
+        return False
+    with _THUMB_BUSY_LOCK:
+        if key in _THUMB_BUSY or key in _THUMB_FAILED:
+            return False
+        _THUMB_BUSY.add(key)
+
+    def _run() -> None:
+        ok = False
+        try:
+            p = thumb_path(cover_file, width, poster=poster, build=True)
+            try:
+                ok = bool(p and p.parent == THUMB_DIR and p.exists())
+            except OSError:
+                ok = False
+        except Exception:
+            ok = False
+        finally:
+            with _THUMB_BUSY_LOCK:
+                _THUMB_BUSY.discard(key)
+                if not ok and len(_THUMB_FAILED) < 2000:
+                    _THUMB_FAILED.add(key)
+
+    try:
+        _THUMB_POOL.submit(_run)
+        return True
+    except Exception:
+        with _THUMB_BUSY_LOCK:
+            _THUMB_BUSY.discard(key)
+        return False
 
 
 def _poster_meta_path(cover_file: str) -> Path:
@@ -510,8 +568,7 @@ def schedule_poster(cover_file: str, cfg: Optional[Dict[str, Any]] = None) -> bo
                     _POSTER_FAILED.add(key)
 
     try:
-        from .threadpool import submit_task
-        submit_task(_run)
+        _POSTER_POOL.submit(_run)
         return True
     except Exception:
         with _POSTER_BUSY_LOCK:

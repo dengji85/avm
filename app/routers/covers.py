@@ -69,8 +69,13 @@ def get_cover(movie_id: int, request: Request, poster: int = 0, w: int = 0) -> R
     if path is None:
         path = images.cover_path(row["cover"] or "")
     if path and w:
-        # 列表按卡片宽度取缩略图（只缩不放）；详情不带 w，仍用原图
-        path = images.thumb_path(row["cover"] or "", w, poster=bool(poster)) or path
+        # 列表按卡片宽度取缩略图（只缩不放）；缩略图尚未生成时先返回现有图，
+        # 并在后台单线程补生成，避免请求线程同步裁图在 ARM / NAS 上拖慢首屏。
+        thumb = images.thumb_path(row["cover"] or "", w, poster=bool(poster), build=False)
+        if thumb is None:
+            images.schedule_thumb(row["cover"] or "", w, poster=bool(poster))
+        else:
+            path = thumb
     if path:
         st = path.stat()
         etag = f'"{int(st.st_mtime)}.{st.st_size}"'
