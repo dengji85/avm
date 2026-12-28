@@ -94,9 +94,10 @@ const cfg = reactive({
   scraper: {
     order: [], timeout: 20, delay_ms: 0, workers: 4, overwrite: false,
     chrome_debug_port: 9222,
-    avwiki: { base_url: '', cookie: '' },
-    javbus: { base_url: '', cookie: '' },
-    javdb: { base_url: '', cookie: '' },
+    avwiki: { base_url: '', cookie: '', mirrors: [], direct: false },
+    javbus: { base_url: '', cookie: '', mirrors: [], direct: false },
+    javdb: { base_url: '', cookie: '', mirrors: [], direct: false },
+    fc2db: { base_url: '', cookie: '', mirrors: [], direct: false },
     http_json: {}, http_html: {},
   },
   ffmpeg_path: '',
@@ -161,6 +162,25 @@ const PRESET_SITES = [
 
 const providers = reactive({ available: [], active: [] })
 const provOn = reactive({})
+/* 镜像地址输入框文本（保存 / 测试时转回数组，见 parseMirrors） */
+const mirrorText = reactive({ avwiki: '', javbus: '', javdb: '', fc2db: '' })
+/* 数据源参数跟随各自源展开（卡片内嵌），不再单独占一个面板 */
+const PARAM_SOURCES = ['avwiki', 'javbus', 'javdb', 'fc2db', 'http_json', 'http_html']
+const SRC_BASE_PH = {
+  avwiki: 'https://av-wiki.net',
+  javbus: 'https://www.javbus.com',
+  javdb: 'https://javdb.com',
+  fc2db: 'https://fc2db.net',
+}
+const expandedParams = reactive({})
+function hasSourceParams(id) { return PARAM_SOURCES.includes(id) }
+function toggleSourceParams(id) { expandedParams[id] = !expandedParams[id] }
+function sourceBasePh(id) { return SRC_BASE_PH[id] || 'https://' }
+function sourceCookiePh(id) {
+  if (id === 'avwiki') return t('settings.cookieLoader')
+  if (id === 'javbus') return t('settings.cookieOpt')
+  return t('settings.cookieOpt2')
+}
 const saving = ref(false)
 const loading = ref(false)
 
@@ -407,12 +427,16 @@ async function load() {
     // 后端不下发 api_key，只能问「有没有设过」
     loadEmby()
     cfg.scraper = Object.assign(
-      { order: [], timeout: 20, delay_ms: 0, workers: 4, overwrite: false, chrome_debug_port: 9222, avwiki: {}, javbus: {}, javdb: {}, http_json: {}, http_html: {} },
+      { order: [], timeout: 20, delay_ms: 0, workers: 4, overwrite: false, chrome_debug_port: 9222, avwiki: {}, javbus: {}, javdb: {}, fc2db: {}, http_json: {}, http_html: {} },
       c.scraper,
     )
-    cfg.scraper.avwiki = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.avwiki)
-    cfg.scraper.javbus = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.javbus)
-    cfg.scraper.javdb = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.javdb)
+    cfg.scraper.avwiki = Object.assign({ base_url: '', cookie: '', mirrors: [], direct: false }, cfg.scraper.avwiki)
+    cfg.scraper.javbus = Object.assign({ base_url: '', cookie: '', mirrors: [], direct: false }, cfg.scraper.javbus)
+    cfg.scraper.javdb = Object.assign({ base_url: '', cookie: '', mirrors: [], direct: false }, cfg.scraper.javdb)
+    cfg.scraper.fc2db = Object.assign({ base_url: '', cookie: '', mirrors: [], direct: false }, cfg.scraper.fc2db)
+    ;['avwiki', 'javbus', 'javdb', 'fc2db'].forEach((id) => {
+      mirrorText[id] = (cfg.scraper[id].mirrors || []).join(', ')
+    })
     cfg.wiki = Object.assign({ languages: ['ja', 'zh'] }, c.wiki)
     cfg.subtitles = Object.assign(
       { enabled: true, providers: [], search_timeout: 12, max_workers: 10,
@@ -446,7 +470,9 @@ async function load() {
       return ia - ib
     })
     providers.active = pv.active || []
-    providers.available.forEach((p) => { provOn[p.id] = orderList.includes(p.id) })
+    // 以真实生效列表（active）初始化开关，而不是只看 order：像 fc2db 这类
+    // 靠兜底进入抓取链的源，虽然不在 order 里但实际启用中，之前会被误显示为关。
+    providers.available.forEach((p) => { provOn[p.id] = providers.active.includes(p.id) })
     // 安全 / 会话配置（server 段）
     cfg.server = Object.assign(
       {
@@ -1270,6 +1296,11 @@ async function saveScraper() {
   const enabledOrder = providers.available.filter((p) => provOn[p.id]).map((p) => p.id)
   if (!enabledOrder.length) { toast(t('settings.atLeastOneSource'), 'err'); return }
 
+  const parseMirrors = (s) => String(s || '').split(/[\s,;，；]+/).map((x) => x.trim()).filter(Boolean)
+  const sourceWithMirrors = (id) => ({
+    ...cfg.scraper[id], mirrors: parseMirrors(mirrorText[id]), enabled: !!provOn[id],
+  })
+
   saving.value = true
   try {
     await putConfig({
@@ -1279,13 +1310,16 @@ async function saveScraper() {
         delay_ms: Number(cfg.scraper.delay_ms) || 0,
         workers: Math.max(1, Number(cfg.scraper.workers) || 1),
         overwrite: !!cfg.scraper.overwrite,
-        http_json: hj,
-        http_html: hh,
-        avwiki: cfg.scraper.avwiki,
-        javbus: cfg.scraper.javbus,
-        javdb: cfg.scraper.javdb,
+        local_nfo: { ...(cfg.scraper.local_nfo || {}), enabled: !!provOn.local_nfo },
+        http_json: { ...hj, enabled: !!provOn.http_json },
+        http_html: { ...hh, enabled: !!provOn.http_html },
+        avwiki: sourceWithMirrors('avwiki'),
+        javbus: sourceWithMirrors('javbus'),
+        javdb: sourceWithMirrors('javdb'),
+        fc2db: sourceWithMirrors('fc2db'),
       },
     })
+    clearTestState()
     toast(t('settings.sourceSaved'), 'ok')
     await load()
   } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
@@ -1387,47 +1421,182 @@ async function persistProvOrder() {
   }
 }
 
-const testCode = ref('')
-const testing = ref(false)
-const testOut = reactive({ lines: [], cls: '' })
-
-async function runTest() {
-  testing.value = true
-  testOut.lines = [t('settings.testing')]
-  testOut.cls = ''
+/* ---------------- 数据源体检（一键测试 / 单源测试） ---------------- */
+const TEST_DEFAULT_CODE = 'SSIS-001'
+const TEST_STATE_KEY = 'avm.scraperTest.v1'
+function readTestState() {
   try {
-  const order = providers.available.filter((p) => provOn[p.id]).map((p) => p.id)
-  const override = { scraper: { order, chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222 } }
-  const aw = cfg.scraper.avwiki || {}
-  if (aw.base_url || aw.cookie) override.scraper.avwiki = { ...aw }
-  if (cfg.scraper.javbus.base_url || cfg.scraper.javbus.cookie) override.scraper.javbus = { ...cfg.scraper.javbus }
-  if (cfg.scraper.javdb.base_url || cfg.scraper.javdb.cookie) override.scraper.javdb = { ...cfg.scraper.javdb }
+    const raw = localStorage.getItem(TEST_STATE_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch (e) { return null }
+}
+const savedTest = readTestState()
+const testCode = ref((savedTest && typeof savedTest.inputCode === 'string' && savedTest.inputCode.trim()) || TEST_DEFAULT_CODE)
+const testing = ref(false)
+const testingId = ref('')
+const testRan = ref(false)
+const testResults = reactive({})
+const testMeta = reactive({ code: '', codeSource: '', elapsed: 0, coverOk: false, coverUrl: '', summary: null })
+/* 最近一次测试的时间戳；结果与测试番号一起存本地，刷新页面仍能看到上一轮结果 */
+const testAt = ref(0)
 
-  const r = await apiTest({ code: testCode.value.trim() || undefined, override })
-  const lines = [t('settings.testCode') + (r.code || t('settings.firstInLib'))]
-  let hit = false
-  ;(r.results || []).forEach((res) => {
-    if (res.ok) {
-      hit = true
-      const f = res.fields || {}
-      const bits = []
-      if (f.title) bits.push(t('settings.tTitle') + f.title)
-      if (f.actresses && f.actresses.length) bits.push(t('settings.tActress') + f.actresses.join('、'))
-      if (f.genres && f.genres.length) bits.push(t('settings.tGenre') + f.genres.join('、'))
-      if (f.studio) bits.push(t('settings.tStudio') + f.studio)
-      lines.push(`✓ [${res.provider}] ${bits.join('；') || t('settings.connectedOK', { p: res.provider })}`)
-    } else {
-      lines.push(`✗ [${res.provider}] ${res.reason || t('settings.connectedFail', { p: res.provider })}`)
+function persistTestState() {
+  try {
+    localStorage.setItem(TEST_STATE_KEY, JSON.stringify({
+      inputCode: testCode.value.trim(),
+      at: testAt.value,
+      ran: testRan.value,
+      meta: { ...testMeta },
+      results: { ...testResults },
+    }))
+  } catch (e) { /* 禁用 localStorage 时忽略，仅本次会话有效 */ }
+}
+
+function restoreTestState() {
+  const d = readTestState()
+  if (!d) return
+  if (typeof d.inputCode === 'string' && d.inputCode.trim()) testCode.value = d.inputCode.trim()
+  testAt.value = Number(d.at) || 0
+  testRan.value = !!d.ran
+  if (d.meta && typeof d.meta === 'object') Object.assign(testMeta, d.meta)
+  if (d.results && typeof d.results === 'object') {
+    Object.keys(d.results).forEach((k) => {
+      const v = d.results[k]
+      if (v && typeof v === 'object' && v.provider) testResults[k] = v
+    })
+  }
+}
+
+function clearTestState() {
+  Object.keys(testResults).forEach((k) => { delete testResults[k] })
+  testRan.value = false
+  testMeta.code = ''
+  testMeta.codeSource = ''
+  testMeta.elapsed = 0
+  testMeta.coverOk = false
+  testMeta.coverUrl = ''
+  testMeta.summary = null
+  testAt.value = 0
+  try { localStorage.removeItem(TEST_STATE_KEY) } catch (e) { /* ignore */ }
+}
+restoreTestState()
+
+const STATUS_KEYS = {
+  ok: 'stOk', blocked: 'stBlocked', neterr: 'stNeterr', miss: 'stMiss',
+  skipped: 'stSkipped', disabled: 'stDisabled', parse_err: 'stParse',
+}
+const HINT_KEYS = {
+  ok: 'thOk', disabled: 'thDisabled', kind_skip: 'thKindSkip', local: 'thLocal',
+  not_configured: 'thNotConfigured', blocked_cookie: 'thBlockedCookie',
+  blocked_rate: 'thBlockedRate', neterr_proxy: 'thNeterrProxy',
+  neterr_direct: 'thNeterrDirect', neterr: 'thNeterr', miss: 'thMiss', parse: 'thParse',
+}
+const CHAN_KEYS = { mirror: 'chanMirror', direct: 'chanDirect', proxy: 'chanProxy', local: 'chanLocal' }
+const testAtText = computed(() => {
+  if (!testAt.value) return ''
+  const d = new Date(testAt.value)
+  if (Number.isNaN(d.getTime())) return ''
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+})
+
+function testStatusLabel(r) {
+  return t('settings.' + (STATUS_KEYS[r && r.status] || 'stMiss'))
+}
+function testHint(r) {
+  return t('settings.' + (HINT_KEYS[r && r.hint_key] || 'thMiss'))
+}
+function testChannel(r) {
+  return r && r.channel ? t('settings.' + (CHAN_KEYS[r.channel] || 'chanDirect')) : ''
+}
+function testResultLine(r) {
+  if (!r) return ''
+  if (r.ok) {
+    const f = r.fields || {}
+    const bits = []
+    const title = String(f.title || '')
+    if (title) bits.push(title.length > 34 ? title.slice(0, 34) + '…' : title)
+    if (Array.isArray(f.actresses) && f.actresses.length) bits.push(f.actresses.slice(0, 2).join(' / '))
+    return bits.join(' · ')
+  }
+  const hint = testHint(r)
+  const reason = r.reason && r.reason !== hint ? r.reason : ''
+  return [reason, hint].filter(Boolean).join(' · ')
+}
+function testAttemptsTip(r) {
+  const list = (r && r.attempts) || []
+  if (list.length < 2) return ''
+  return list.map((a) => {
+    const chan = a.via === 'mirror' ? t('settings.chanMirror') : (a.route === 'proxy' ? t('settings.chanProxy') : t('settings.chanDirect'))
+    const st = a.status ? `HTTP ${a.status}` : (a.error || 'fail')
+    return `${a.host || ''} [${chan}] ${st}`
+  }).join('\n')
+}
+const testSummaryItems = computed(() => {
+  const s = testMeta.summary
+  if (!s) return []
+  const keys = ['ok', 'blocked', 'neterr', 'miss', 'skipped', 'disabled', 'parse_err']
+  return keys.filter((k) => Number(s[k] || 0) > 0).map((k) => ({
+    key: k,
+    label: t('settings.' + (STATUS_KEYS[k] || 'stMiss')),
+    count: Number(s[k]) || 0,
+  }))
+})
+
+function buildScraperOverride() {
+  const parse = (s) => String(s || '').split(/[\s,;，；]+/).map((x) => x.trim()).filter(Boolean)
+  const src = (id) => ({ ...(cfg.scraper[id] || {}), mirrors: parse(mirrorText[id]), enabled: !!provOn[id] })
+  const sc = {
+    timeout: Number(cfg.scraper.timeout) || 20,
+    delay_ms: Math.max(0, Number(cfg.scraper.delay_ms) || 0),
+    workers: Math.max(1, Number(cfg.scraper.workers) || 4),
+    chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222,
+    user_agent: cfg.scraper.user_agent || '',
+    local_nfo: { ...(cfg.scraper.local_nfo || {}), enabled: !!provOn.local_nfo },
+    avwiki: src('avwiki'),
+    javbus: src('javbus'),
+    javdb: src('javdb'),
+    fc2db: src('fc2db'),
+  }
+  try { sc.http_json = { ...JSON.parse(jsonText.value || '{}'), enabled: !!provOn.http_json } } catch (e) { /* 非法 JSON 用后端已保存值 */ }
+  try { sc.http_html = { ...JSON.parse(htmlText.value || '{}'), enabled: !!provOn.http_html } } catch (e) { /* 同上 */ }
+  return { scraper: sc, network: { proxy: cfg.network.proxy || '' } }
+}
+
+async function runScraperTest(ids = null) {
+  if (testing.value) return
+  const only = Array.isArray(ids) && ids.length ? ids : null
+  testing.value = true
+  testingId.value = only && only.length === 1 ? only[0] : ''
+  if (!only) {
+    // 一键全测：清掉上一轮残留结果，避免旧状态冒充新结果
+    Object.keys(testResults).forEach((k) => { delete testResults[k] })
+  }
+  try {
+    const payload = { code: testCode.value.trim() || undefined, override: buildScraperOverride() }
+    if (only) payload.providers = only
+    // 单源诊断不测封面下载（封面通常来自其它站点，耗时且不说明本源问题）
+    if (only) payload.check_cover = false
+    const r = await apiTest(payload)
+    if (!only) {
+      testRan.value = true
+      testMeta.code = r.code || ''
+      testMeta.codeSource = r.code_source || ''
+      testMeta.elapsed = Number(r.elapsed_ms) || 0
+      testMeta.coverOk = !!r.cover_ok
+      testMeta.coverUrl = r.cover_url || ''
+      testMeta.summary = r.summary || null
+      testAt.value = Date.now()
     }
-  })
-  if (r.cover_ok) lines.push(t('settings.coverOK'))
-  else if (r.cover_url) lines.push(t('settings.coverFail'))
-  testOut.lines = lines
-  testOut.cls = hit ? 'ok' : 'err'
+    ;(r.results || []).forEach((res) => { if (res && res.provider) testResults[res.provider] = res })
+    persistTestState()
   } catch (e) {
-  testOut.lines = [t('settings.reqFail') + (e.message || e)]
-  testOut.cls = 'err'
-  } finally { testing.value = false }
+    toast(t('settings.reqFail') + (e.message || e), 'err')
+  } finally {
+    testing.value = false
+    testingId.value = ''
+  }
 }
 
 /* ---------------- 解析预览 ---------------- */
@@ -2512,8 +2681,29 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
         <div class="panel">
           <div class="panel-head">{{ $t('settings.dataSource') }} <span class="sub">{{ $t('settings.dataSourceSub') }}</span></div>
           <div class="panel-body">
+            <div class="diag-bar">
+              <input v-model="testCode" class="inp diag-code" :placeholder="$t('settings.testPh')" @keyup.enter="runScraperTest()" />
+              <button class="btn primary tiny" :disabled="testing" @click="runScraperTest()">
+                {{ testing && !testingId ? $t('settings.testing') : $t('settings.testAll') }}
+              </button>
+            </div>
+            <div v-if="testRan && testMeta.summary" class="diag-sum">
+              <span class="muted sm">
+                {{ $t('settings.testCode') }}{{ testMeta.code || '—' }}
+                <template v-if="testMeta.codeSource === 'sample'">（{{ $t('settings.testSample') }}）</template>
+                · {{ testMeta.elapsed }} ms
+              </span>
+              <span v-if="testAtText" class="muted sm">{{ $t('settings.testLastAt') }}{{ testAtText }}</span>
+              <span v-for="s in testSummaryItems" :key="s.key" class="sum-chip" :class="'st-' + s.key">
+                {{ s.label }} {{ s.count }}
+              </span>
+              <span v-if="testMeta.coverUrl" class="sum-chip" :class="testMeta.coverOk ? 'st-ok' : 'st-blocked'">
+                {{ testMeta.coverOk ? $t('settings.coverOK') : $t('settings.coverFail') }}
+              </span>
+            </div>
+            <p v-if="testRan && testMeta.summary" class="muted sm diag-tip">{{ $t('settings.diagHint') }}</p>
             <div v-for="(p, i) in providers.available" :key="p.id" class="prov"
-                 :class="{ dragging: provDrag.idx === i, 'drop-target': provDrag.over === i && provDrag.idx !== -1 && provDrag.idx !== i }"
+                 :class="{ dragging: provDrag.idx === i, 'drop-target': provDrag.over === i && provDrag.idx !== -1 && provDrag.idx !== i, 'params-open': !!expandedParams[p.id] }"
                  draggable="true"
                  @dragstart="onProvDragStart(i, $event)"
                  @dragover.prevent="onProvDragOver(i)"
@@ -2530,10 +2720,54 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
                   <span v-if="providers.active.includes(p.id)" class="badge ok">{{ $t('settings.active') }}</span>
                 </div>
                 <div class="prov-desc">{{ p.desc }}</div>
+                <div v-if="testResults[p.id]" class="prov-res" :class="'st-' + testResults[p.id].status"
+                     :title="testAttemptsTip(testResults[p.id])">
+                  <span class="pr-badge">{{ testStatusLabel(testResults[p.id]) }}</span>
+                  <span v-if="testResults[p.id].elapsed_ms" class="pr-meta">{{ testResults[p.id].elapsed_ms }} ms</span>
+                  <span v-if="testChannel(testResults[p.id])" class="pr-meta">{{ testChannel(testResults[p.id]) }}</span>
+                  <span v-if="testResults[p.id].code" class="pr-meta pr-code">{{ testResults[p.id].code }}</span>
+                  <span v-if="testResults[p.id].auto_code" class="pr-meta" :title="$t('settings.testAutoHint')">{{ $t('settings.testAuto') }}</span>
+                  <span class="pr-msg">{{ testResultLine(testResults[p.id]) }}</span>
+                </div>
               </div>
               <div class="prov-ord">
+                <button v-if="hasSourceParams(p.id)" class="btn tiny ghost prov-param-btn"
+                        :class="{ on: !!expandedParams[p.id] }" :aria-expanded="!!expandedParams[p.id]"
+                        @click.stop="toggleSourceParams(p.id)">
+                  {{ $t('settings.params') }}
+                </button>
+                <button class="btn tiny ghost prov-test-btn" :disabled="testing" @click.stop="runScraperTest([p.id])">
+                  {{ testingId === p.id ? $t('settings.testing') : $t('settings.testOne') }}
+                </button>
                 <button class="btn tiny ghost" :disabled="i === 0" @click="moveProvider(p.id, -1)" :data-tip="$t('settings.moveUp')">↑</button>
                 <button class="btn tiny ghost" :disabled="i === providers.available.length - 1" @click="moveProvider(p.id, 1)" :data-tip="$t('settings.moveDown')">↓</button>
+              </div>
+              <div v-if="hasSourceParams(p.id) && expandedParams[p.id]" class="prov-params"
+                   @dragstart.stop.prevent @click.stop>
+                <template v-if="p.id === 'http_json' || p.id === 'http_html'">
+                  <p class="hint">{{ $t('settings.customSourceHint') }}</p>
+                  <textarea v-if="p.id === 'http_json'" v-model="jsonText" rows="8" spellcheck="false"></textarea>
+                  <textarea v-else v-model="htmlText" rows="8" spellcheck="false"></textarea>
+                </template>
+                <template v-else>
+                  <p class="hint">{{ $t('settings.mirrorHint') }}</p>
+                  <div class="field">
+                    <label>Base URL</label>
+                    <input v-model="cfg.scraper[p.id].base_url" :placeholder="sourceBasePh(p.id)" />
+                  </div>
+                  <div class="field">
+                    <label>{{ $t('settings.mirrors') }}</label>
+                    <input v-model="mirrorText[p.id]" :placeholder="$t('settings.mirrorsPh')" />
+                  </div>
+                  <div v-if="p.id !== 'fc2db'" class="field">
+                    <label>Cookie</label>
+                    <input v-model="cfg.scraper[p.id].cookie" :placeholder="sourceCookiePh(p.id)" />
+                  </div>
+                  <label class="chk-line">
+                    <input type="checkbox" v-model="cfg.scraper[p.id].direct" />
+                    <span>{{ $t('settings.direct') }}</span>
+                  </label>
+                </template>
               </div>
             </div>
             <p v-if="!providers.available.length" class="muted">{{ $t('settings.noSource') }}</p>
@@ -2541,6 +2775,9 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
               {{ $t('settings.mtMovedHint') }}
               <button class="link-btn" @click="state.settingsTab = 'ext'">{{ $t('settings.tab.ext') }} →</button>
             </p>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveScraper">{{ $t('settings.srcSave') }}</button>
           </div>
         </div>
 
@@ -2563,51 +2800,6 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
               <label>{{ $t('settings.overwrite') }}</label>
               <label class="toggle"><input type="checkbox" v-model="cfg.scraper.overwrite" /><span class="track"></span></label>
             </div>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-head">{{ $t('settings.siteParams') }}</div>
-          <div class="panel-body">
-            <div class="site">
-              <b>AV-Wiki</b>
-              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.avwiki.base_url" placeholder="https://av-wiki.net" /></div>
-              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.avwiki.cookie" :placeholder="$t('settings.cookieLoader')" /></div>
-            </div>
-            <div class="site">
-              <b>JavBus</b>
-              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.javbus.base_url" placeholder="https://www.javbus.com" /></div>
-              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.javbus.cookie" :placeholder="$t('settings.cookieOpt')" /></div>
-            </div>
-            <div class="site">
-              <b>JavDB</b>
-              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.javdb.base_url" placeholder="https://javdb.com" /></div>
-              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.javdb.cookie" :placeholder="$t('settings.cookieOpt2')" /></div>
-            </div>
-
-            <p class="hint">{{ $t('settings.customSourceHint') }}</p>
-            <details class="adv">
-              <summary>{{ $t('settings.advJson') }}</summary>
-              <textarea v-model="jsonText" rows="7" spellcheck="false"></textarea>
-            </details>
-            <details class="adv">
-              <summary>{{ $t('settings.advHtml') }}</summary>
-              <textarea v-model="htmlText" rows="7" spellcheck="false"></textarea>
-            </details>
-          </div>
-          <div class="panel-foot">
-            <button class="btn primary" :disabled="saving" @click="saveScraper">{{ $t('settings.srcSave') }}</button>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-head">{{ $t('settings.connTest') }}</div>
-          <div class="panel-body">
-            <div class="hstack">
-              <input v-model="testCode" :placeholder="$t('settings.testPh')" style="max-width:280px" />
-              <button class="btn" :disabled="testing" @click="runTest">{{ testing ? $t('settings.testing') : $t('settings.startTest') }}</button>
-            </div>
-            <pre v-if="testOut.lines.length" class="test-out" :class="testOut.cls">{{ testOut.lines.join('\n') }}</pre>
           </div>
         </div>
 
@@ -3927,15 +4119,45 @@ watch(tab, (v) => { if (v === 'about') loadLogs() })
 .prov-name { display: flex; align-items: center; gap: var(--sp-2); font-weight: 500; }
 .prov-name code { font-size: var(--fs-xs); color: var(--c-text-3); }
 .prov-desc { font-size: var(--fs-sm); color: var(--c-text-3); margin-top: 2px; }
-.prov-ord { display: flex; gap: 2px; }
-
-.site {
-  padding: var(--sp-3);
-  border-radius: var(--r-md);
-  background: var(--c-surface-2);
+.prov-ord { display: flex; gap: 2px; align-items: center; flex-shrink: 0; }
+.prov-test-btn { margin-right: 4px; white-space: nowrap; }
+.prov-param-btn { margin-right: 2px; white-space: nowrap; }
+.prov-param-btn.on { color: var(--c-primary); background: var(--c-primary-soft); border-color: var(--c-primary); }
+.prov.params-open { flex-wrap: wrap; align-items: flex-start; cursor: default; }
+.prov-params {
+  flex: 1 1 100%; min-width: 0;
   display: flex; flex-direction: column; gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  cursor: default;
 }
+.prov-params .hint { margin: 0; }
+.prov-params textarea { font-family: 'JetBrains Mono', monospace; font-size: var(--fs-sm); }
+.prov-res { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 11.5px; line-height: 1.6; color: var(--c-text-2); }
+.pr-badge { padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--c-surface-3, rgba(128,128,128,.16)); color: var(--c-text-2); }
+.prov-res.st-ok .pr-badge { background: var(--c-ok-soft); color: var(--c-ok); }
+.prov-res.st-blocked .pr-badge { background: rgba(229,72,77,.14); color: var(--c-danger, #e5484d); }
+.prov-res.st-neterr .pr-badge { background: rgba(255,180,84,.14); color: var(--c-warn, #ffb454); }
+.prov-res.st-parse_err .pr-badge { background: var(--c-primary-soft); color: var(--c-primary); }
+.prov-res.st-disabled .pr-badge, .prov-res.st-skipped .pr-badge { color: var(--c-text-3); }
+.pr-meta { color: var(--c-text-3); white-space: nowrap; }
+.pr-code { font-family: 'JetBrains Mono', monospace; }
+.pr-msg { flex: 1 1 100%; min-width: 0; color: var(--c-text-2); word-break: break-word; }
+.diag-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.diag-code { flex: 1; min-width: 180px; max-width: 360px; }
+.diag-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.diag-tip { margin: 0 0 10px; }
+.sum-chip { display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; font-size: 11px; line-height: 1.8; color: var(--c-text-2); border: 1px solid var(--c-line); background: var(--c-surface-2); }
+.sum-chip.st-ok { color: var(--c-ok); border-color: var(--c-ok); }
+.sum-chip.st-blocked { color: var(--c-danger, #e5484d); border-color: var(--c-danger, #e5484d); }
+.sum-chip.st-neterr { color: var(--c-warn, #ffb454); border-color: var(--c-warn, #ffb454); }
+.sum-chip.st-parse_err { color: var(--c-primary); border-color: var(--c-primary); }
+
 .site > b { font-size: var(--fs-md); }
+.chk-line { display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--c-text-2); cursor: pointer; }
+.chk-line input { accent-color: var(--c-primary); }
 
 .adv summary { cursor: pointer; font-size: var(--fs-md); color: var(--c-text-2); padding: var(--sp-1) 0; }
 .adv summary:hover { color: var(--c-text); }

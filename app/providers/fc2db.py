@@ -28,8 +28,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
-from ..proxy import proxies_for
-from .base import BaseProvider, MetaResult, NetError
+from .base import BaseProvider, MetaResult, NetError, http_get as _http_get
 
 _DEFAULT_BASE = "https://fc2db.net"
 
@@ -61,12 +60,16 @@ class Fc2dbProvider(BaseProvider):
     desc = "FC2-PPV 专用：标题 / 封面 / 贩卖日 / 标签（MetaTube 的 FC2 源失效后的替代）"
     #: 只处理 FC2：普通番号它没有条目，避免每部片都空转一次
     handles = ("fc2",)
+    test_code = "FC2-PPV-4936167"
 
     # -------------------------------------------------------------- 工具
 
     @property
     def base(self) -> str:
         return str(self.options.get("base_url") or _DEFAULT_BASE).rstrip("/")
+
+    def _base_for_mirrors(self) -> str:
+        return self.base
 
     @staticmethod
     def num_of(code: str) -> str:
@@ -82,39 +85,68 @@ class Fc2dbProvider(BaseProvider):
         return cand if 6 <= len(cand) <= 8 else ""
 
     def _get_json(self, path: str) -> Any:
-        """GET 一个 REST 路径并解析 JSON。
+        """GET 一个 REST 路径并解析 JSON（支持镜像直连优先 + 原站代理回退）。
 
         连不上 / 5xx / 返回人机验证页都算**临时故障**：抛 ``NetError``，让调度层
         记成 neterr（可重试、不写进跳过名单），而不是当成「这部片不存在」。
         """
-        import requests
-
-        from ..config import outbound_verify_tls
-
-        proxy = str(self.scfg.get("proxy") or "").strip()
-        _throttle()
-        try:
-            resp = requests.get(self.base + path, headers=_HEADERS,
-                                timeout=self.timeout,
-                                proxies=proxies_for(self.base + path, override=proxy),
-                                verify=outbound_verify_tls())
-        except Exception as e:  # 连接拒绝 / DNS / 超时 / TLS
-            raise NetError("FC2DB 连接失败：%s" % e)
-        if resp.status_code >= 500:
-            raise NetError("FC2DB 返回 HTTP %d（站点暂时不稳定）" % resp.status_code)
-        if resp.status_code == 404:
+        url = self.base + path
+        scfg_one = dict(self.scfg, retries=1)   # 单次候选不叠加重试，失败快速换通道
+        attempts = []
+        last_diag: Dict[str, Any] = {}
+        last_error = ""
+        all_not_found = True
+        for cand, force_direct, via in self.request_variants(url):
+            _throttle()
+            err: Dict[str, Any] = {}
+            diag: Dict[str, Any] = {}
+            t0 = time.monotonic()
+            text = _http_get(cand, scfg_one, self.options, _HEADERS, err_out=err,
+                             force_direct=force_direct, diag_out=diag,
+                             minimal_headers=True, network_proxy=self._network_proxy())
+            diag = dict(diag or {})
+            diag.setdefault("elapsed_ms", int((time.monotonic() - t0) * 1000))
+            diag["via"] = via
+            diag["force_direct"] = bool(force_direct)
+            status = int(diag.get("status") or 0)
+            if text:
+                try:
+                    data = json.loads(text)
+                except Exception:
+                    msg = "FC2DB 触发人机验证（请求过于频繁），稍后重试"
+                    diag.update({"ok": False, "error": msg})
+                    attempts.append(diag)
+                    last_diag, last_error, all_not_found = diag, msg, False
+                    continue
+                diag.update({"ok": True, "error": ""})
+                attempts.append(diag)
+                self.last_diag = {"attempts": attempts, **diag}
+                self.last_error = ""
+                return data
+            if status == 404:
+                # 作品不存在：尝试下一个候选（镜像条目可能不全）；全部 404 才算未收录
+                diag.update({"ok": False, "error": diag.get("error") or "HTTP 404"})
+                attempts.append(diag)
+                last_diag = diag
+                continue
+            all_not_found = False
+            if status in (403, 429):
+                msg = "FC2DB 限流（HTTP %d），稍后重试即可" % status
+            elif status >= 500:
+                msg = "FC2DB 返回 HTTP %d（站点暂时不稳定）" % status
+            elif status:
+                msg = "FC2DB 返回 HTTP %d" % status
+            else:
+                msg = "FC2DB 连接失败：%s" % (err.get("msg") or diag.get("error") or "网络错误")
+            diag.update({"ok": False, "error": msg})
+            attempts.append(diag)
+            last_diag, last_error = diag, msg
+        self.last_diag = ({"attempts": attempts, **last_diag} if last_diag
+                          else {"attempts": attempts})
+        if all_not_found:
+            self.last_error = ""
             return []  # 作品不存在：按未收录处理（不是故障）
-        # 403 / 429 是站点明确的「你太快了」信号：区别于 404，属于可重试的临时限流
-        if resp.status_code in (403, 429):
-            raise NetError("FC2DB 限流（HTTP %d），稍后重试即可" % resp.status_code)
-        if resp.status_code >= 400:
-            raise NetError("FC2DB 返回 HTTP %d" % resp.status_code)
-        text = resp.text or ""
-        try:
-            return json.loads(text)
-        except Exception:
-            # 剩下几乎都是「年齢確認 / Turnstile」挑战页（HTML）
-            raise NetError("FC2DB 触发人机验证（请求过于频繁），稍后重试")
+        raise NetError(last_error or "FC2DB 请求失败")
 
     # -------------------------------------------------------------- 抓取
 

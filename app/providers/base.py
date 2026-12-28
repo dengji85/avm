@@ -3,12 +3,43 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import outbound_verify_tls
-from ..proxy import proxies_for
+from ..proxy import proxies_for, route_label
 
 MetaResult = Dict[str, Any]
+
+
+def normalize_mirrors(raw: Any) -> List[str]:
+    """把 ``mirrors`` 配置归一成去重后的 base URL 列表（支持列表 / 逗号 / 换行）。
+
+    允许用户只写域名（自动补 https://），去掉末尾斜杠；非法值忽略。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = re.split(r"[\s,;，；]+", raw)
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x) for x in raw if x is not None]
+    else:
+        return []
+    out: List[str] = []
+    for item in items:
+        u = str(item or "").strip().rstrip("/")
+        if not u:
+            continue
+        if not re.match(r"^https?://", u, re.I):
+            u = "https://" + u
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 FIELDS = (
     # code：本地 NFO/JSON 里的番号（num/id）。过去没有它，番号会在 normalize
@@ -40,6 +71,8 @@ class BaseProvider:
     name: str = "base"
     label: str = "基础数据源"
     desc: str = ""
+    #: 无测试番号时，一键盘点自动给本源的「适配测试番号」（如 FC2 / 素人专用源）
+    test_code: str = ""
 
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
@@ -47,6 +80,8 @@ class BaseProvider:
         self.options: Dict[str, Any] = self.scfg.get(self.name, {}) or {}
         # 最近一次 fetch 的失败原因（供测试接口诊断用）
         self.last_error: str = ""
+        # 最近一次 HTTP 请求的通道诊断：{attempts, via, route, status, elapsed_ms, url, ...}
+        self.last_diag: Dict[str, Any] = {}
 
     def enabled(self) -> bool:
         return bool(self.options.get("enabled", True))
@@ -98,14 +133,77 @@ class BaseProvider:
     def timeout(self) -> int:
         return int(self.scfg.get("timeout", 20))
 
+    def _network_proxy(self) -> Optional[str]:
+        """取本配置快照里的全局代理；未提供 network 段时返回 None（回退全局配置）。"""
+        net = self.cfg.get("network")
+        if isinstance(net, dict):
+            return str(net.get("proxy") or "")
+        return None
+
     def http_get(self, url: str, headers: Optional[Dict[str, str]] = None) -> Optional[str]:
-        # 用可变容器接收模块级实现的失败原因，落到 last_error 供诊断接口展示。
-        # 否则失败时上层只能看到「返回空」，无法区分是 404 / 反爬 / 代理不通 / 超时。
-        err: Dict[str, Any] = {}
-        text = http_get(url, self.scfg, self.options, headers, err_out=err)
-        if err.get("msg"):
-            self.last_error = str(err["msg"])
-        return text
+        """按「镜像直连优先 → 原站（代理/直连）」顺序取文本。
+
+        每个候选请求都记录诊断信息到 ``last_diag``，供一键测试展示实际走了
+        哪条通道、耗时多少；HTTP 200 但返回反爬验证页也会被判为失败并自动
+        尝试下一个候选（如镜像被拦时回退原站代理）。
+        """
+        attempts: List[Dict[str, Any]] = []
+        last_diag: Dict[str, Any] = {}
+        last_msg = ""
+        for cand, force_direct, via in self.request_variants(url):
+            err: Dict[str, Any] = {}
+            diag: Dict[str, Any] = {}
+            text = http_get(cand, self.scfg, self.options, headers, err_out=err,
+                            force_direct=force_direct, diag_out=diag,
+                            network_proxy=self._network_proxy())
+            diag = dict(diag or {})
+            diag["via"] = via
+            diag["force_direct"] = bool(force_direct)
+            blocker = ""
+            if text:
+                head = text.lstrip()[:1]
+                if head not in ("{", "["):
+                    blocker = detect_blocker(text)
+            if text and not blocker:
+                diag["ok"] = True
+                attempts.append(diag)
+                self.last_diag = {"attempts": attempts, **diag}
+                self.last_error = ""
+                return text
+            msg = blocker or str(err.get("msg") or "返回空（无响应内容）")
+            diag["ok"] = False
+            diag["error"] = msg
+            attempts.append(diag)
+            last_diag = diag
+            last_msg = msg
+        self.last_diag = ({"attempts": attempts, **last_diag} if last_diag
+                          else {"attempts": attempts})
+        self.last_error = last_msg
+        return None
+
+    def _base_for_mirrors(self) -> str:
+        """本源用于镜像 URL 改写的主地址（无则不支持镜像）。"""
+        return str(getattr(self, "base_url", "") or self.options.get("base_url") or "").rstrip("/")
+
+    def request_variants(self, url: str) -> List[Tuple[str, bool, str]]:
+        """返回本次请求的候选 ``[(url, force_direct, via)]``。
+
+        配置了 ``mirrors`` 时：先把 URL 里的主地址替换成各镜像地址（强制直连、
+        不走代理/环境变量代理）依次尝试；全部失败再走原站地址（是否直连看本
+        源的 ``direct`` 开关，否则跟随全局 ``network.proxy``）。
+        """
+        direct = _truthy(self.options.get("direct"))
+        base = self._base_for_mirrors()
+        out: List[Tuple[str, bool, str]] = []
+        if base and (url == base or url.startswith(base + "/")):
+            rest = url[len(base):]
+            for mirror in normalize_mirrors(self.options.get("mirrors")):
+                if mirror and mirror != base:
+                    out.append((mirror + rest, True, "mirror"))
+        seen = {u for u, _d, _v in out}
+        if url not in seen:
+            out.append((url, direct, "base"))
+        return out or [(url, direct, "base")]
 
     @staticmethod
     def normalize(meta: Dict[str, Any], source: str) -> "MetaResult":
@@ -115,7 +213,11 @@ class BaseProvider:
 
 def http_get(url: str, scfg: Dict[str, Any], options: Dict[str, Any],
              headers: Optional[Dict[str, str]] = None,
-             err_out: Optional[Dict[str, Any]] = None) -> Optional[str]:
+             err_out: Optional[Dict[str, Any]] = None,
+             force_direct: bool = False,
+             diag_out: Optional[Dict[str, Any]] = None,
+             minimal_headers: bool = False,
+             network_proxy: Optional[str] = None) -> Optional[str]:
     """模块级 HTTP GET（供 BaseProvider 与女优资料插件等复用）。
 
     处理代理 / 完整浏览器请求头 / 数据源级 Cookie / 重试，并复用 scfg 里的
@@ -124,6 +226,10 @@ def http_get(url: str, scfg: Dict[str, Any], options: Dict[str, Any],
     err_out：可选的可变容器，用于回传失败原因（{"msg": "..."}）。调用方（如
     BaseProvider.http_get）据此把原因写到 last_error，让诊断接口能给出可操作
     的提示，而不是笼统的「返回空」。
+
+    force_direct：绕过全局代理与环境变量代理（镜像直连 / 数据源直连）
+    diag_out：可选容器，回传本次请求的通道、HTTP 状态、耗时与重试次数
+    minimal_headers：只发送显式 headers（FC2DB 等站点要求「少而素」的请求头）
     """
     try:
         import requests
@@ -131,34 +237,38 @@ def http_get(url: str, scfg: Dict[str, Any], options: Dict[str, Any],
         return None
     import time
     from urllib.parse import urlparse
-    proxy = scfg.get("proxy") or ""
-    # 完整浏览器请求头：JavBus 的 driver-verify 会检查 Accept/Referer 等，
-    # 只发 User-Agent 会被当成脚本而拦在验证页外。
-    origin = ""
-    try:
-        p = urlparse(url)
-        origin = f"{p.scheme}://{p.netloc}"
-    except Exception:
+    proxy = str(options.get("proxy") or scfg.get("proxy") or "").strip()
+    route = route_label(url, override=proxy, force_direct=force_direct,
+                        network_proxy=network_proxy)
+    merged: Dict[str, str] = {}
+    if not minimal_headers:
+        # 完整浏览器请求头：JavBus 的 driver-verify 会检查 Accept/Referer 等，
+        # 只发 User-Agent 会被当成脚本而拦在验证页外。
         origin = ""
-    merged: Dict[str, str] = {
-        "User-Agent": scfg.get(
-            "user_agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                  "image/webp,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "gzip, deflate",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-User": "?1",
-    }
-    if origin:
-        merged["Referer"] = origin + "/"
+        try:
+            p = urlparse(url)
+            origin = f"{p.scheme}://{p.netloc}"
+        except Exception:
+            origin = ""
+        merged = {
+            "User-Agent": scfg.get(
+                "user_agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                      "image/webp,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+        }
+        if origin:
+            merged["Referer"] = origin + "/"
     merged.update(options.get("headers") or {})
     merged.update(headers or {})
     # 数据源级 Cookie：用于绕过 av-wiki / JavBus 等站点的反爬验证页。
@@ -174,16 +284,19 @@ def http_get(url: str, scfg: Dict[str, Any], options: Dict[str, Any],
                 k, v = part.split("=", 1)
                 cookie_dict[k.strip()] = v.strip()
     timeout = int(scfg.get("timeout", 20))
-    retries = int(scfg.get("retries", 3)) or 1
+    retries = max(1, int(scfg.get("retries", 3)) or 1)
     last_exc: Exception = None
+    last_error = ""
     for attempt in range(retries):
+        t0 = time.monotonic()
         try:
             resp = requests.get(
                 url,
                 timeout=timeout,
                 headers=merged,
                 cookies=cookie_dict,
-                proxies=proxies_for(url, override=proxy),
+                proxies=proxies_for(url, override=proxy, force_direct=force_direct,
+                                    network_proxy=network_proxy),
                 # 默认校验服务器证书；仅 server.insecure_skip_verify=true 时跳过
                 # （逃生口，代价是失去出站中间人防护）
                 verify=outbound_verify_tls(),
@@ -202,18 +315,32 @@ def http_get(url: str, scfg: Dict[str, Any], options: Dict[str, Any],
                 # requests 对无声明响应默认给 ISO-8859-1，不可信，改从 HTML 里找
                 declared = _html_charset(resp.text) or "utf-8"
             resp.encoding = declared
+            if diag_out is not None:
+                diag_out.update({
+                    "url": url, "route": route,
+                    "status": int(resp.status_code or 200),
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "tries": attempt + 1, "error": "",
+                })
             return resp.text
         except Exception as exc:  # 代理隧道抖动 / 超时 / 4xx
             last_exc = exc
+            status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            last_error = _human_http_error(exc)
+            if diag_out is not None:
+                diag_out.update({
+                    "url": url, "route": route, "status": status,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "tries": attempt + 1, "error": last_error,
+                })
             # 4xx 是确定性结果（404 番号不存在、403 被拒、401 未授权），
             # 重试只是成倍放大耗时且结果不变，直接退出。
-            status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
-            if 400 <= int(status) < 500:
+            if 400 <= status < 500:
                 break
             if attempt < retries - 1:
                 time.sleep(0.4 * (attempt + 1))
     if err_out is not None and last_exc is not None:
-        err_out["msg"] = _human_http_error(last_exc)
+        err_out["msg"] = last_error or _human_http_error(last_exc)
     return None
 
 

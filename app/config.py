@@ -324,6 +324,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "name": "JavBus",
             "base_url": "https://www.javbus.com",
+            # 镜像地址：有镜像时先逐个直连尝试（不走代理、更快），全部失败再回退
+            # 原站 base_url（按 direct / 全局 network.proxy 出站）。
+            "mirrors": [],
+            # 本数据源始终直连（不走全局代理）；镜像本身已强制直连，无需勾选
+            "direct": False,
             # 从浏览器复制的 Cloudflare clearance Cookie，格式：cf_clearance=xxxx; 其他=yyy
             # 仅在被 Cloudflare 拦截时填写，留空则尝试直连
             "cookie": "",
@@ -332,12 +337,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "name": "JavDB",
             "base_url": "https://javdb.com",
+            "mirrors": [],
+            "direct": False,
             "cookie": "",
         },
         "avwiki": {
             "enabled": True,
             "name": "AV-Wiki (素人)",
             "base_url": "https://av-wiki.net",
+            "mirrors": [],
+            "direct": False,
         },
         # FC2-PPV 专用元数据源（MetaTube 内置的 FC2 源失效后的替代）：
         # 只对 FC2 番号发请求，其它番号在 can_handle 阶段就跳过，零开销。
@@ -345,6 +354,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "name": "FC2DB",
             "base_url": "https://fc2db.net",
+            "mirrors": [],
+            "direct": False,
         },
         "http_json": {
             "enabled": False,

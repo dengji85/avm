@@ -32,7 +32,7 @@ from . import ai as ai_mod
 from . import (ai_core, ai_extra, ai_job_scope, ai_jobs, asr, dedupe, dlna,
                emby as emby_mod, images, meta_translate, monthly_report, nfo_writer,
                phash, plugins, providers,
-               scanner, scraper, scrape_diag, store, subprobe, subqc, subtext,
+               scanner, scraper, scrape_diag, scraper_test, store, subprobe, subqc, subtext,
                subtitles, translate, vtt)
 from .config import (COVER_DIR, DATA_DIR, IN_CONTAINER, avatar_dir, _deep_merge,
                      current_access_token, emby_cfg, load_config, public_base_url,
@@ -1034,95 +1034,12 @@ def list_providers() -> Dict[str, Any]:
 
 @router.post("/scraper/test")
 def test_scrape(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """数据源一键 / 单源体检（不写库、不改配置）。
+
+    支持 ``override`` 传入设置页尚未保存的配置、``code`` 指定测试番号、
+    ``providers`` 只测指定源；逻辑在 ``app/scraper_test.py``。
     """
-    快速验证当前（或临时覆盖的）抓取配置能否真实抓到元数据。
-
-    不写入数据库，仅做探测，用于国内网络下确认代理 / CF Cookie 配置有效，
-    再决定是否全量抓取。可携带 ``override`` 传入临时代理 / Cookie 即时测试，
-    也可携带 ``code`` 指定测试番号（留空则用库里第一个有番号的影片）。
-    """
-    base_cfg = load_config(refresh=True)
-    override = payload.get("override") or {}
-    cfg = _deep_merge(base_cfg, override) if override else copy.deepcopy(base_cfg)
-
-    plist = providers.build_providers(cfg)
-    if not plist:
-        return {"ok": False, "reason": "没有启用任何元数据源", "code": None,
-                "results": [], "cover_ok": False, "cover_url": None}
-
-    code = str(payload.get("code") or "").strip()
-    movie_for_test: Optional[Dict[str, Any]] = None
-    if not code:
-        with db() as conn:
-            row = query_one(
-                conn,
-                "SELECT code, title FROM movies WHERE has_code=1 AND code != '' "
-                "ORDER BY id LIMIT 1",
-            )
-            if row:
-                code = row["code"]
-                movie_for_test = {"code": row["code"], "title": row["title"], "key": row["code"]}
-    if not code:
-        return {"ok": False, "reason": "库里没有可用番号，请在「测试番号」框填一个真实番号",
-                "code": None, "results": [], "cover_ok": False, "cover_url": None}
-    if movie_for_test is None:
-        movie_for_test = {"code": code, "title": code, "key": code}
-        # 本地 NFO 源要按影片文件路径去找同名 .nfo / .json，只有番号是查不到的。
-        # 若库里存在该番号，就取真实影片（含 files）来测，否则本地源必然「返回空」。
-        try:
-            with db() as conn:
-                row = query_one(conn, "SELECT id FROM movies WHERE code=? LIMIT 1", (code,))
-                if row:
-                    det = store.movie_detail(conn, int(row["id"]))
-                    if det and det.get("files"):
-                        movie_for_test = det
-        except Exception:
-            pass
-
-    results: List[Dict[str, Any]] = []
-    first_cover: Optional[str] = None
-    for p in plist:
-        # 智能刮削会跳过的源（如 avwiki 只收录素人片）：直接标注「跳过」，
-        # 不发请求。否则测普通番号时会因反爬/404 报红，看起来像故障。
-        try:
-            if not p.can_handle(movie_for_test):
-                results.append({
-                    "provider": p.name, "ok": False, "skipped": True,
-                    "reason": "该番号类型不在本源收录范围（实际刮削会自动跳过，非故障）",
-                })
-                continue
-        except Exception:
-            pass
-        try:
-            meta = p.fetch(movie_for_test)
-        except Exception as exc:
-            results.append({"provider": p.name, "ok": False, "reason": f"请求异常: {exc}"})
-            continue
-        if meta:
-            fields = {k: v for k, v in meta.items() if k != "source"}
-            results.append({"provider": p.name, "ok": True, "fields": fields})
-            if not first_cover and meta.get("cover"):
-                first_cover = str(meta["cover"])
-        else:
-            reason = getattr(p, "last_error", "") or "返回空（验证页 / 番号不存在 / 代理不通）"
-            results.append({"provider": p.name, "ok": False, "reason": reason})
-
-    cover_ok = False
-    if first_cover:
-        try:
-            data = images.download(first_cover, cfg)
-            cover_ok = bool(data)
-        except Exception:
-            cover_ok = False
-
-    success = any(r.get("ok") for r in results)
-    return {
-        "ok": success,
-        "code": code,
-        "cover_ok": cover_ok,
-        "cover_url": first_cover,
-        "results": results,
-    }
+    return scraper_test.run(payload)
 
 
 @router.post("/scrape")

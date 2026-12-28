@@ -351,8 +351,8 @@ onBeforeUnmount(() => {
             <span>{{ $t('ai.chat.prefLine', { what: chat.prefText }) }}</span>
             <button class="asst-link" @click="chat.clearPrefs()">{{ $t('ai.chat.prefClear') }}</button>
           </div>
-          <div v-if="!chat.busy" class="asst-chips">
-            <button v-for="c in chat.quickChips" :key="c.label" class="asst-chip" @click="chat.runChip(c)">
+          <div v-if="!chat.busy" class="asst-chips" :title="$t('ai.chat.chipsTip')">
+            <button v-for="c in chat.quickChips" :key="c.id || c.label" class="asst-chip" @click="chat.runChip(c)">
               {{ c.label }}
             </button>
           </div>

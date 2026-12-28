@@ -44,12 +44,41 @@ def _direct_host(url: str) -> bool:
                 or ip.is_reserved or ip.is_unspecified)
 
 
-def proxies_for(url: str = "", override: str = "") -> Optional[Dict[str, str]]:
+def _effective_proxy(override: str = "", network_proxy: Optional[str] = None) -> str:
+    """``override`` > 显式传入的 network_proxy > 全局配置（None 才回退全局）。
+
+    显式传入空串表示「这次请求不走代理」（诊断接口用未保存的表单值测试时，
+    不能被已保存的全局代理覆盖）。
+    """
+    p = str(override or "").strip()
+    if p:
+        return p
+    if network_proxy is not None:
+        return str(network_proxy).strip()
+    return global_proxy()
+
+
+def proxies_for(url: str = "", override: str = "",
+                force_direct: bool = False,
+                network_proxy: Optional[str] = None) -> Optional[Dict[str, str]]:
     """统一出站代理：``override`` > 全局 ``network.proxy``；内网返回 ``None``。
 
     返回值可直接作为 ``requests`` 的 ``proxies=`` 参数（None 表示直连）。
+    ``force_direct=True`` 用于「直连源 / 镜像优先」：返回显式禁用字典，
+    连 ``HTTP_PROXY`` / ``HTTPS_PROXY`` 环境变量也一并绕过，避免假直连。
     """
-    p = str(override or "").strip() or global_proxy()
+    if force_direct:
+        return {"http": None, "https": None}
+    p = _effective_proxy(override, network_proxy)
     if not p or _direct_host(url):
         return None
     return {"http": p, "https": p}
+
+
+def route_label(url: str = "", override: str = "",
+                force_direct: bool = False,
+                network_proxy: Optional[str] = None) -> str:
+    """本次请求实际走的通道：``direct`` / ``proxy``（供诊断展示）。"""
+    if force_direct or _direct_host(url):
+        return "direct"
+    return "proxy" if _effective_proxy(override, network_proxy) else "direct"

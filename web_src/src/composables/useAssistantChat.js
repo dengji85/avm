@@ -128,6 +128,68 @@ export function useAssistantChat({ ai, movie }) {
     return true
   }
 
+  /* ---------------- 常用操作：按使用习惯与当前情境排序 ---------------- */
+  const HABIT_KEY = 'avm.asst.habits.v1'
+  const HABIT_HALF_LIFE_MS = 14 * 24 * 3600 * 1000
+  const MAX_QUICK_ACTIONS = 6
+  function readHabits() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(HABIT_KEY) || 'null')
+      const scores = {}
+      const last = {}
+      if (raw && typeof raw === 'object') {
+        for (const [id, v] of Object.entries(raw.scores || {})) {
+          const n = Number(v)
+          if (Number.isFinite(n) && n > 0) scores[id] = n
+        }
+        for (const [id, v] of Object.entries(raw.last || {})) {
+          const n = Number(v)
+          if (Number.isFinite(n) && n > 0) last[id] = n
+        }
+      }
+      return { scores, last }
+    } catch (e) { return { scores: {}, last: {} } }
+  }
+  const habits = reactive(readHabits())
+  /** 记录一次操作：旧分数按半衰期衰减后 +1，偶尔用一次的老习惯会慢慢让位给新习惯 */
+  function recordAction(id) {
+    if (!id) return
+    const now = Date.now()
+    const prev = Number(habits.scores[id]) || 0
+    const last = Number(habits.last[id]) || 0
+    const decay = last ? Math.pow(0.5, Math.max(0, now - last) / HABIT_HALF_LIFE_MS) : 0
+    habits.scores[id] = Math.min(60, prev * decay + 1)
+    habits.last[id] = now
+    try {
+      localStorage.setItem(HABIT_KEY, JSON.stringify({ scores: habits.scores, last: habits.last }))
+    } catch (e) { /* 隐私模式写不了，忽略：本次会话内仍会按习惯排序 */ }
+  }
+  function habitBonus(id, now) {
+    const s = Number(habits.scores[id]) || 0
+    if (!(s > 0)) return 0
+    const last = Number(habits.last[id]) || now
+    const decayed = s * Math.pow(0.5, Math.max(0, now - last) / HABIT_HALF_LIFE_MS)
+    // 对数压缩：点得多不会永久霸榜，但足够把常用操作稳定排到前面
+    return Math.min(7, Math.log1p(decayed) * 2.4)
+  }
+  /** 对话路由落到的操作 id：让聊天里做的也算使用习惯，不只统计点 chip */
+  const SKILL_ACTION = {
+    plot: 'mv_plot', ask: 'mv_ask', similar: 'mv_similar', tags: 'mv_tags',
+    info: 'mv_info', subs: 'mv_subs', web: 'mv_web',
+  }
+  const LIB_ACTION = {
+    recommend: 'lib_recommend', recent: 'lib_recent', taste: 'lib_taste',
+    watch_stats: 'lib_watch', health: 'lib_health',
+  }
+  /** 从找片原话里识别「其实点的是哪个常用操作」 */
+  function recordFindHabit(text) {
+    const s = String(text || '')
+    if (/没封面|缺封面|无封面/.test(s)) return recordAction('lib_nocover')
+    if (/还没看|未看|没看过/.test(s) && /收藏|喜欢/.test(s)) return recordAction('lib_fav_unwatched')
+    if (/4k|高清|高画质/i.test(s)) return recordAction('lib_4k')
+    if (/中文字幕|中字|有字幕/.test(s)) return recordAction('lib_sub')
+  }
+
   /* ---------------- 主动摘要：打开面板时先给一眼库况 ---------------- */
   const digest = reactive({ loading: false, ready: false, total: 0, noCover: 0, noPlot: 0 })
   async function loadDigest() {
@@ -154,15 +216,18 @@ export function useAssistantChat({ ai, movie }) {
   function digestAction(kind) {
     if (busy.value) return
     if (kind === 'nocover') {
+      recordAction('lib_nocover')
       pushUser(t('ai.chat.digestNocover'))
       return runPreset({ kind: 'search', params: { flags: ['nocover'], sort: 'added_desc', page_size: 8 } })
     }
+    recordAction('lib_health')
     pushUser(t('ai.chat.digestHealth'))
     return runPreset({ kind: 'health', params: {} })
   }
   /** 库况里的「批量补封面」：直接走管理请求，生成刮削草稿再让用户确认 */
   function digestScrape() {
     if (busy.value) return
+    recordAction('lib_cover_batch')
     const ask = t('ai.chat.digestScrapeAsk')
     pushUser(ask)
     return runManage(ask)
@@ -218,6 +283,7 @@ export function useAssistantChat({ ai, movie }) {
       label = `${t(kind === 'series' ? 'ai.chat.moreSeries' : 'ai.chat.moreStudio')} · ${val}`
     }
     if (fromCard) pushUser(label)
+    recordAction('mv_more_' + kind)
     return runPreset({ kind: 'search', params })
   }
   function moreResults({ fromCard = true } = {}) {
@@ -254,21 +320,77 @@ export function useAssistantChat({ ai, movie }) {
     return t(keys[current.value] || 'ai.chat.thinking')
   })
 
-  /** 输入框上方的快捷问题：只留 3 个最常见的，其余交给大白话输入 */
-  const quickChips = computed(() => {
-    if (!hasMovie.value) {
-      return [
-        { label: t('ai.libTonight'), kind: 'library', preset: { kind: 'recommend', params: { limit: 8 } } },
-        { label: t('ai.libRecent'), kind: 'library', preset: { kind: 'recent', params: { limit: 8 } } },
-        { label: t('ai.libP_health'), kind: 'library', preset: { kind: 'health', params: {} } },
-      ]
+  /**
+   * 常用操作目录：按当前上下文（打开影片 / 整库）取候选，再叠加
+   * 基础热度 + 使用习惯（半衰期衰减）+ 情境加成（缺封面、字幕有无、找片偏好、模型是否就绪）。
+   */
+  function rankedActions() {
+    const now = Date.now()
+    const aiKnown = !!ai.ready || !ai.checking
+    const aiPenalty = aiKnown && !ai.ready ? -3.6 : 0
+    const localBonus = aiKnown && !ai.ready ? 0.8 : 0
+    const list = []
+    const add = (id, label, extra, base) => {
+      list.push({ id, label, ...extra, score: base + habitBonus(id, now), order: list.length })
     }
-    return [
-      { label: t('ai.chat.chipPlot'), kind: 'plot' },
-      { label: t('ai.chat.chipSimilar'), kind: 'similar' },
-      { label: t('ai.chat.chipTags'), kind: 'tags' },
-    ]
-  })
+    if (hasMovie.value) {
+      const m = movie.value || {}
+      const tags = Array.isArray(m.tags) ? m.tags.length : 0
+      const hasSub = !!ai.hasSubtitles
+      const hasActress = Array.isArray(m.actresses) ? m.actresses.length > 0 : !!m.actresses
+      add('mv_plot', t('ai.chat.chipPlot'), { action: 'skill', skill: 'plot' },
+        6.0 + (m.plot ? 0 : 2.2) + aiPenalty)
+      add('mv_info', t('ai.chat.chipInfo'), { action: 'skill', skill: 'info' }, 5.2 + localBonus)
+      add('mv_tags', t('ai.chat.chipTags'), { action: 'skill', skill: 'tags' },
+        4.6 + (tags ? 0 : 1.2) + aiPenalty)
+      add('mv_similar', t('ai.chat.chipSimilar'), { action: 'skill', skill: 'similar' }, 4.8 + aiPenalty)
+      add('mv_ask', t('ai.chat.chipAsk'), { action: 'skill', skill: 'ask', ask: t('ai.askQuick1') },
+        4.0 + (hasSub ? 1.8 : -0.8) + aiPenalty)
+      add('mv_subs', t('ai.chat.chipSubs'), { action: 'skill', skill: 'subs' },
+        3.7 + (hasSub ? 0.3 : 0.9) + aiPenalty)
+      if (hasActress) {
+        add('mv_more_actress', t('ai.chat.moreActress'), { action: 'more', value: 'actress' }, 4.2 + localBonus)
+      }
+      if (m.series) {
+        add('mv_more_series', t('ai.chat.moreSeries'), { action: 'more', value: 'series' }, 3.4 + localBonus)
+      }
+      if (m.studio) {
+        add('mv_more_studio', t('ai.chat.moreStudio'), { action: 'more', value: 'studio' }, 3.2 + localBonus)
+      }
+      add('mv_web', t('ai.chat.chipWeb'), { action: 'skill', skill: 'web' }, 2.6 + aiPenalty)
+    } else {
+      add('lib_recommend', t('ai.libTonight'),
+        { action: 'preset', preset: { kind: 'recommend', params: { limit: 8 } } }, 6.0)
+      add('lib_recent', t('ai.libRecent'),
+        { action: 'preset', preset: { kind: 'recent', params: { limit: 8 } } }, 5.6)
+      add('lib_health', t('ai.chat.digestHealth'), { action: 'digest', value: 'health' }, 5.4)
+      add('lib_taste', t('ai.libP_taste'),
+        { action: 'preset', preset: { kind: 'taste', params: {} } }, 5.0)
+      add('lib_sub', t('ai.chat.chipCnSub'),
+        { action: 'preset', preset: { kind: 'search', params: { flags: ['subtitle'], sort: 'added_desc', page_size: 8 } } },
+        4.6 + (prefs.subtitle ? 2 : 0))
+      add('lib_watch', t('ai.chat.chipWatchN'),
+        { action: 'preset', preset: { kind: 'watch_stats', params: {} } }, 4.2)
+      add('lib_fav_unwatched', t('ai.libP_favUnwatched'),
+        { action: 'preset', preset: { kind: 'search', params: { flags: ['favorite', 'unwatched'], sort: 'added_desc', page_size: 8 } } },
+        4.0 + (prefs.unwatched ? 2 : 0))
+      add('lib_nocover', t('ai.chat.digestNocover'), { action: 'digest', value: 'nocover' },
+        3.6 + (digest.noCover > 0 ? 2.2 : 0))
+      add('lib_4k', t('ai.chat.chipHd4k'),
+        { action: 'preset', preset: { kind: 'search', params: { flags: ['hd4k'], sort: 'added_desc', page_size: 8 } } },
+        3.4 + (prefs.hd4k ? 2 : 0))
+      if (ai.ready) {
+        add('lib_cover_batch', t('ai.chat.digestScrape'), { action: 'digest', value: 'scrape' },
+          3.2 + (digest.noCover > 0 ? 2.4 : 0))
+      }
+    }
+    return list.sort((a, b) => (b.score - a.score) || (a.order - b.order))
+  }
+
+  /** 输入框上方的常用操作：随上下文与使用习惯动态排序取前 6 个，其余交给大白话输入 */
+  const quickChips = computed(() => rankedActions()
+    .slice(0, MAX_QUICK_ACTIONS)
+    .map(({ score, order, ...action }) => action))
 
   /* ---------------- 消息流 ---------------- */
 
@@ -428,13 +550,17 @@ export function useAssistantChat({ ai, movie }) {
     // 本机能答的统计 / 健康问题先答：不需要模型，也不会把「没封面」当成找片关键词。
     // 只有「所有 / 批量 + 生成 / 翻译」这类整库动作才让给 agent。
     if (libKind && libKind !== 'recommend' && libOk && !batch) {
+      recordAction(LIB_ACTION[libKind])
       return runPreset(presetOf(libKind))
     }
     // 管理类诉求交给 agent：查设置、测正则、生成待确认草稿
     if (manage) return runManage(text)
     // 找片：「50岁以上」「有没有中文字幕的」这类本地条件优先，解析不出再交给模型
     if (FIND_RE.test(text) && libOk) return runFind(text)
-    if (libKind === 'recommend' && libOk) return runPreset(presetOf(libKind))
+    if (libKind === 'recommend' && libOk) {
+      recordAction('lib_recommend')
+      return runPreset(presetOf(libKind))
+    }
 
     if (!hasMovie.value) {
       // 没开影片却问「这部讲什么」：指代落空，直接说清楚，绝不拿去当检索词
@@ -475,15 +601,28 @@ export function useAssistantChat({ ai, movie }) {
     } else {
       return
     }
+    recordAction('mv_more_' + target)
     pushUser(label)
     return runPreset({ kind: 'search', params })
   }
 
-  /** 点 chip：chip 自带技能，不再猜意图 */
+  /** 点 chip：chip 自带技能，不再猜意图；使用习惯决定 chip 的排序 */
   function runChip(c) {
     if (!c || busy.value) return
+    // digest / more 由各自的下游函数记录习惯（欢迎页摘要按钮共用同一批 id）
+    if (c.action === 'digest') {
+      return c.value === 'scrape' ? digestScrape() : digestAction(c.value)
+    }
+    if (c.action === 'more') return runMore(c.value)
+    if (c.action === 'skill') {
+      pushUser(c.label)
+      return runSkill(c.skill || c.kind, { askText: c.ask || '', force: c.force !== false })
+    }
+    recordAction(c.id)
     pushUser(c.label)
-    if (c.kind === 'library') return runPreset(c.preset || { kind: 'recommend', params: {} })
+    if (c.kind === 'library' || c.action === 'preset') {
+      return runPreset(c.preset || { kind: 'recommend', params: {} })
+    }
     return runSkill(c.kind, { askText: c.ask || '', force: c.force !== false })
   }
 
@@ -536,6 +675,7 @@ export function useAssistantChat({ ai, movie }) {
 
   async function runSkill(kind, { force = true, askText = '' } = {}) {
     if (busy.value) return
+    recordAction(SKILL_ACTION[kind])
 
     // 联网查资料：需要模型与搜索后端，agent 会把未配置的原因转述出来
     if (kind === 'web') {
@@ -886,6 +1026,8 @@ export function useAssistantChat({ ai, movie }) {
       && !(local.like && local.like.length)
       && !(local.q && local.q.length)
     const useModel = ai.ready && !localConfident
+    // 纯结构性条件（中文字幕 / 4K / 没封面 / 收藏未看）也计入对应常用操作的习惯
+    if (localConfident) recordFindHabit(text)
     resetLibrary()
     busy.value = true
     current.value = 'library'

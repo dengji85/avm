@@ -25,6 +25,7 @@ class AvWikiProvider(BaseProvider):
     desc = "av-wiki.net 素人化名→真名映射，补齐素人片元数据（无封面，封面回退其它源）"
     # av-wiki 只收录素人片：非素人番号直接跳过，不再为空转浪费一次 CDP 抓取
     handles = ("amateur",)
+    test_code = "MFC-354"
 
     def __init__(self, cfg: Dict[str, Any]) -> None:
         super().__init__(cfg)
