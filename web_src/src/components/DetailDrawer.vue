@@ -1554,10 +1554,17 @@ watch(tab, (t) => {
 
 function onKey(e) {
   if (!open.value) return
-  if (e.key === 'Escape') {
+  const tag = ((e.target && e.target.tagName) || '').toLowerCase()
+  const typing = tag === 'input' || tag === 'textarea' || tag === 'select'
+    || !!(e.target && e.target.isContentEditable)
+  // 通用关闭键：Esc / Backspace / Alt+←（输入框内不拦截，避免误删内容）
+  const backKey = !typing && !e.ctrlKey && !e.metaKey
+    && (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft'))
+  if (e.key === 'Escape' || backKey) {
     if (actressModal.value) { actressModal.value = ''; return }
     if (sitesMoreOpen.value) { sitesMoreOpen.value = false; return }
     if (lightboxSrc.value) { closeLightbox(); return }
+    if (backKey) e.preventDefault()
     close()
     return
   }
@@ -1663,6 +1670,14 @@ onBeforeUnmount(() => {
                       {{ mv.actresses.slice(0, 3).join(' / ') }}
                     </span>
                   </div>
+                </div>
+                <!-- 元数据翻译：放在标题旁一级可见，不用滚到下方「简介」标签 -->
+                <div v-if="mv.title || mv.plot" class="hstack wrap meta-tr-top">
+                  <button class="btn tiny ghost" :disabled="metaTr.busy"
+                          :title="$t('detail.metaTranslateTip')" @click="runMetaTranslate(hasMetaTr)">
+                    🌐 {{ metaTr.busy ? $t('ai.working') : (hasMetaTr ? $t('detail.metaRetranslate') : $t('detail.metaTranslate')) }}
+                  </button>
+                  <span v-if="!ai.ready" class="hint">{{ $t('detail.metaNeedAi') }}</span>
                 </div>
                 <!-- 主操作：按「播放 / 标记 / 站点 / 维护」四组平铺，全部一级可见，不藏菜单 -->
                 <div class="dd-actions">
@@ -3021,6 +3036,7 @@ onBeforeUnmount(() => {
 .plot-tr-head { display: flex; align-items: center; gap: 6px; }
 .plot-tr-lang { font-size: var(--fs-sm); color: var(--c-text-3); }
 .meta-tr-bar { margin-top: 8px; align-items: center; }
+.meta-tr-top { margin: 4px 0 2px; align-items: center; }
 /* 冷归档提示条：离线时描红，并保留单部回迁入口（离线时点击会由后端给出原因） */
 .cold-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--c-line); border-radius: 8px; background: var(--c-surface-2); font-size: var(--fs-sm); }
 .cold-box.off { border-color: var(--c-err, #f85149); }

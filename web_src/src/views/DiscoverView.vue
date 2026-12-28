@@ -16,7 +16,7 @@ import { t, contentLang } from '../i18n/index.js'
 import { toast, fmtMin, fmtSize, qualityTag, coverFallback } from '../utils.js'
 import {
   listMovies, getRecommend, getFacets, getMovie, coverThumbUrl, toggleFlag,
-  streamUrl, strmHlsUrl, strmCacheProgress,
+  streamUrl, strmHlsUrl, strmCacheProgress, metaTranslate, aiStatus,
 } from '../api.js'
 import videojs from 'video.js'
 import 'video.js/dist/video-js.css'
@@ -464,6 +464,7 @@ async function openDetail(m) {
   detailLoading.value = true
   detailImgIdx.value = 0
   detailMovie.value = (m && typeof m === 'object') ? m : null
+  checkAiReady()
   try {
     detailMovie.value = await getMovie(id)
     loadFrames(detailMovie.value)   // 详情大图优先用原片画面帧
@@ -506,6 +507,67 @@ const detailKinds = computed(() => {
   return [...(m.genres || []), ...(m.tags || [])].filter(Boolean).slice(0, 14)
 })
 const detailFiles = computed(() => ((detailMovie.value && detailMovie.value.files) || []).slice(0, 5))
+
+/* 元数据翻译：与经典详情（DetailDrawer）同口径，译文由后端按「影片 + 语言 + 字段」缓存并校验源文本，
+   原文 title / plot 不动；这里只负责取当前界面语言译文与发起翻译请求 */
+const metaTr = reactive({ busy: false, showOriginal: false })
+const aiReady = ref(false)
+let aiChecked = false
+async function checkAiReady() {
+  if (aiChecked) return
+  aiChecked = true
+  try {
+    const r = await aiStatus()
+    aiReady.value = !!r.enabled
+  } catch (e) {
+    aiReady.value = false
+  }
+}
+const metaTrPack = computed(() => {
+  const all = (detailMovie.value && detailMovie.value.translations) || {}
+  return all[contentLang()] || {}
+})
+const detailTitleTr = computed(() => {
+  const src = (detailMovie.value && detailMovie.value.title) || ''
+  const tr = metaTrPack.value.title || ''
+  return tr && tr !== src ? tr : ''
+})
+const detailPlotTr = computed(() => {
+  const tr = metaTrPack.value.plot || ''
+  return tr && tr !== ((detailMovie.value && detailMovie.value.plot) || '') ? tr : ''
+})
+const hasMetaTr = computed(() => !!(detailTitleTr.value || detailPlotTr.value))
+watch(detailId, () => { metaTr.showOriginal = false })
+async function runMetaTranslate(force = false) {
+  const mid = detailId.value
+  if (!mid || metaTr.busy) return
+  if (!aiReady.value) {
+    toast(t('detail.metaNeedAi'), 'err')
+    return
+  }
+  metaTr.busy = true
+  try {
+    const target = contentLang()
+    const r = await metaTranslate(mid, { target, force: !!force })
+    if (detailMovie.value && detailMovie.value.id === mid) {
+      const cur = ((detailMovie.value.translations || {})[target]) || {}
+      const next = { ...cur }
+      Object.entries(r.fields || {}).forEach(([k, v]) => {
+        if (v && v.text) next[k] = v.text
+      })
+      detailMovie.value = {
+        ...detailMovie.value,
+        translations: { ...(detailMovie.value.translations || {}), [target]: next },
+      }
+    }
+    metaTr.showOriginal = false
+    toast(t('detail.metaTranslated'), 'ok')
+  } catch (e) {
+    toast(e.message, 'err')
+  } finally {
+    metaTr.busy = false
+  }
+}
 
 /* ---------------- 播放界面控制（覆盖在全局播放器之上） ---------------- */
 const playingItem = computed(() => {
@@ -613,10 +675,14 @@ function refreshAfterUnlock() {
 function onKey(e) {
   const tag = ((e.target && e.target.tagName) || '').toLowerCase()
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select'
-  if (e.key === 'Escape') {
+    || !!(e.target && e.target.isContentEditable)
+  // 通用返回键：Esc / Backspace / Alt+←（输入框内不拦截，避免误删内容）
+  const backKey = !typing && !e.ctrlKey && !e.metaKey
+    && (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft'))
+  if (e.key === 'Escape' || backKey) {
     if (lbSrc.value) { e.preventDefault(); closeLightbox(); return }
     if (detailId.value) { e.preventDefault(); closeDetail(); return }
-    if (typing) e.target.blur()
+    if (e.key === 'Escape' && typing) e.target.blur()
     return
   }
   // 看图时左右翻页，优先于首页的切换推荐
@@ -820,12 +886,13 @@ watch(checklistHidden, refreshLibTotal)
     <!-- 影片详情：页面内视图，可直接「立即播放」进入播放界面 -->
     <Transition name="disc-view">
       <div v-if="detailId" class="disc-detail">
-        <button class="disc-detail__back" :title="$t('discover.backHome')"
+        <button class="disc-detail__back" :title="$t('discover.backHome') + ' (Esc)'"
                 :aria-label="$t('discover.backHome')" @click="closeDetail">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M15 18l-6-6 6-6" />
           </svg>
+          <span>{{ $t('discover.backHome') }}</span>
         </button>
         <div class="disc-detail__grid">
           <div class="disc-detail__media">
@@ -864,6 +931,10 @@ watch(checklistHidden, refreshLibTotal)
               {{ (detailMovie && (detailMovie.display_code || detailMovie.code)) || '' }}
             </span>
             <h2 class="disc-detail__title">{{ (detailMovie && detailMovie.title) || '' }}</h2>
+            <p v-if="detailTitleTr" class="disc-detail__tr">
+              <span class="disc-detail__tr-tag">{{ $t('detail.metaTranslatedTag') }}</span>
+              <span>{{ detailTitleTr }}</span>
+            </p>
             <p v-if="detailMovie && detailMovie.original_title && detailMovie.original_title !== detailMovie.title"
                class="disc-detail__orig">{{ detailMovie.original_title }}</p>
             <dl class="disc-detail__meta">
@@ -871,9 +942,24 @@ watch(checklistHidden, refreshLibTotal)
             </dl>
             <section class="disc-detail__block">
               <h3>{{ $t('discover.plot') }}</h3>
+              <div v-if="detailPlotTr" class="disc-detail__plot-tr">
+                <span class="disc-detail__tr-tag">{{ $t('detail.metaTranslatedTag') }}</span>
+                <span class="spacer"></span>
+                <button class="disc-detail__trbtn" @click="metaTr.showOriginal = !metaTr.showOriginal">
+                  {{ metaTr.showOriginal ? $t('detail.metaShowTr') : $t('detail.metaShowOrig') }}
+                </button>
+              </div>
               <p class="disc-detail__plot">
-                {{ (detailMovie && detailMovie.plot) || $t('discover.noPlot') }}
+                {{ (detailPlotTr && !metaTr.showOriginal ? detailPlotTr : ((detailMovie && detailMovie.plot) || '')) || $t('discover.noPlot') }}
               </p>
+              <!-- 元数据翻译：与经典详情一致，不依赖 AI 开关也显示入口（未启用时提示去配置） -->
+              <div v-if="detailMovie && (detailMovie.title || detailMovie.plot)" class="disc-detail__meta-tr">
+                <button class="disc-detail__trbtn" :disabled="metaTr.busy"
+                        :title="$t('detail.metaTranslateTip')" @click="runMetaTranslate(hasMetaTr)">
+                  🌐 {{ metaTr.busy ? $t('ai.working') : (hasMetaTr ? $t('detail.metaRetranslate') : $t('detail.metaTranslate')) }}
+                </button>
+                <span v-if="!aiReady" class="disc-detail__trhint">{{ $t('detail.metaNeedAi') }}</span>
+              </div>
             </section>
             <section v-if="detailCast.length" class="disc-detail__block">
               <h3>{{ $t('discover.cast') }}</h3>
@@ -1320,17 +1406,18 @@ html [data-theme] .disc .disc-top__search input,
   padding: 74px clamp(16px, 4vw, 64px) 60px;
 }
 .disc-detail__back {
-  /* 纯箭头圆形小按钮，固定在详情左上角：不与软件名/菜单并列，尽量不抢视觉 */
-  position: fixed; top: 16px; left: clamp(16px, 4vw, 64px); z-index: 12;
-  width: 32px; height: 32px; padding: 0; margin: 0;
-  display: grid; place-items: center;
-  border: 1px solid rgba(255, 255, 255, .14); border-radius: 50%;
-  background: rgba(8, 10, 16, .5); color: var(--on-media, #f1f3f8);
-  cursor: pointer; backdrop-filter: blur(8px);
-  transition: background var(--t-fast), border-color var(--t-fast);
+  /* 顶右侧胶囊按钮：箭头 + 文字，点击区更大；滚动时也始终可点。
+     快捷键同样可返回：Esc / Backspace / Alt+←（看图时先关灯箱） */
+  position: fixed; top: 16px; right: clamp(16px, 4vw, 64px); z-index: 12;
+  height: 38px; padding: 0 14px 0 10px; margin: 0;
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid rgba(255, 255, 255, .18); border-radius: 999px;
+  background: rgba(8, 10, 16, .62); color: var(--on-media, #f1f3f8);
+  font-size: 13px; cursor: pointer; backdrop-filter: blur(8px);
+  transition: background var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
 }
 .disc-detail__back .ic { width: 17px; height: 17px; }
-.disc-detail__back:hover { background: rgba(8, 10, 16, .8); border-color: var(--c-primary, #e0355a); }
+.disc-detail__back:hover { background: rgba(8, 10, 16, .85); border-color: var(--c-primary, #e0355a); transform: translateY(-1px); }
 .disc-detail__grid {
   display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(280px, 1fr);
   gap: clamp(24px, 4vw, 56px);
@@ -1374,6 +1461,25 @@ html [data-theme] .disc .disc-top__search input,
   font: 600 clamp(20px, 2.2vw, 30px)/1.3 var(--c-serif, Georgia, serif); color: var(--c-text, #f1f3f8);
 }
 .disc-detail__orig { margin: 0; font-size: 12px; color: var(--c-text-3, #6b7690); }
+/* 元数据翻译：标题译文 / 简介译文（原文不动，可切换回原文） */
+.disc-detail__tr { display: flex; align-items: baseline; gap: 6px; margin: 6px 0 0; font-size: 13px; line-height: 1.6; color: var(--c-text-2, #b6bed0); }
+.disc-detail__tr-tag {
+  flex: 0 0 auto; padding: 0 5px; border-radius: 4px;
+  border: 1px solid var(--c-line, #232936); background: rgba(255, 255, 255, .06);
+  font-size: 10px; color: var(--c-text-3, #6b7690);
+}
+.disc-detail__plot-tr { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.disc-detail__meta-tr { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.disc-detail__trbtn {
+  height: 28px; padding: 0 10px;
+  border: 1px solid var(--c-line, #232936); border-radius: var(--r-sm, 6px);
+  background: rgba(255, 255, 255, .04); color: var(--c-text-2, #b6bed0);
+  font-size: 12px; cursor: pointer;
+  transition: background var(--t-fast, .12s), border-color var(--t-fast, .12s);
+}
+.disc-detail__trbtn:hover:not(:disabled) { background: rgba(255, 255, 255, .1); border-color: var(--c-primary, #e0355a); }
+.disc-detail__trbtn:disabled { opacity: .6; cursor: default; }
+.disc-detail__trhint { font-size: 11px; color: var(--c-text-3, #6b7690); }
 .disc-detail__meta { display: grid; grid-template-columns: 1fr; gap: 9px; margin: 16px 0 0; }
 .disc-detail__meta div { display: flex; gap: 10px; }
 .disc-detail__meta dt {
